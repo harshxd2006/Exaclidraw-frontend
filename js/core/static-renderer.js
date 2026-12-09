@@ -79,12 +79,16 @@ export function renderElement(ctx, element) {
 
     case 'line':
       drawLine(ctx, element);
-      drawLineLabel(ctx, element);
+      if (editingId !== element.id) {
+        drawLineLabel(ctx, element);
+      }
       break;
 
     case 'arrow':
       drawArrow(ctx, element);
-      drawLineLabel(ctx, element);
+      if (editingId !== element.id) {
+        drawLineLabel(ctx, element);
+      }
       break;
 
     case 'freedraw':

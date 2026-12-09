@@ -12,6 +12,10 @@ let deltaSubscription = null;
 let selectionSubscription = null;
 let lockSubscription = null;
 
+// Returns true if connected to the collaborative drawing backend over WebSocket.
+export function isCollaborationConnected() {
+    return stompClient !== null && stompClient.connected === true;
+}
 
 // Connect to a drawing room.
 export function connectDrawingRoom(

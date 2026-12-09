@@ -4,6 +4,9 @@
 // References Excalidraw's packages/element/src/collision.ts & packages/math/src/
 // ============================================================================
 
+import { getLineMidpoint } from '../drawing/label-renderer.js';
+import { measureText } from '../drawing/text.js';
+
 // Calculates the shortest distance from a point (px, py) to a line segment (x1, y1)-(x2, y2).
 export function distanceToSegment(px, py, x1, y1, x2, y2) {
   const dx = x2 - x1;
@@ -71,8 +74,25 @@ export function isPointInElement(sceneX, sceneY, element, threshold = 6) {
     return diamondDist <= 1.0;
   }
 
-  // 4. Line and Arrow: check distance to line segments.
+  // 4. Line and Arrow: check distance to line segments or label pill.
   if (element.type === 'line' || element.type === 'arrow') {
+    // If the line/arrow has a label, check if click hits inside the label pill
+    if (element.label && element.label.trim().length > 0) {
+      const mid = getLineMidpoint(element);
+      const fontSize = element.labelFontSize || 14;
+      const measured = measureText(element.label, fontSize, 2, 1.25);
+      const pillW = measured.width + 16;
+      const pillH = fontSize + 8;
+      if (
+        sceneX >= mid.x - pillW / 2 - threshold &&
+        sceneX <= mid.x + pillW / 2 + threshold &&
+        sceneY >= mid.y - pillH / 2 - threshold &&
+        sceneY <= mid.y + pillH / 2 + threshold
+      ) {
+        return true;
+      }
+    }
+
     if (element.points && element.points.length >= 2) {
       for (let i = 0; i < element.points.length - 1; i++) {
         const p1 = element.points[i];

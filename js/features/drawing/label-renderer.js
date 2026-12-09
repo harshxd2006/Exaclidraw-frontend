@@ -9,7 +9,7 @@ import { getFontString } from './text.js';
 /**
  * Gets the midpoint of a line/arrow element in scene coordinates.
  */
-function getLineMidpoint(element) {
+export function getLineMidpoint(element) {
   if (element.points && element.points.length >= 2) {
     // For multi-segment lines, use the midpoint of the middle segment.
     const mid = Math.floor((element.points.length - 1) / 2);

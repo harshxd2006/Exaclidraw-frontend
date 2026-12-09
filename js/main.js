@@ -38,7 +38,7 @@ import { onShapeCommitted, updateCanvasCursor } from './features/tools/tool-mana
 import { createPencilStroke, addPencilPoint } from './features/drawing/pencil.js';
 import { normalizeFreehandElement } from './features/drawing/freehand.js';
 import { measureText } from './features/drawing/text.js';
-import { startTextEditor, isEditingText } from './features/ui/text-editor.js';
+import { startTextEditor, commitTextEditor, isEditingText } from './features/ui/text-editor.js';
 import { hitTestElements, hitTestElementsIncludingLocked, doesElementIntersectBox } from './features/selection/hit-test.js';
 import { hitTestTransformHandles, resizeElement, hitTestLineEndpointHandles, hitTestLineMidpointHandles, hitTestLineIntermediateHandles } from './features/selection/transform.js';
 import { initZoomControls } from './features/ui/zoom-controls.js';
@@ -62,8 +62,8 @@ import { initLayersPanel } from './features/ui/layers-panel.js';
 
 import {
     connectDrawingRoom,
-   
-      sendDrawingDelta,
+    isCollaborationConnected,
+    sendDrawingDelta,
     sendCursorUpdate,
     sendSelectionUpdate,
     disconnectDrawingRoom,
@@ -299,6 +299,11 @@ function seedDemonstrationElements() {
 // Checks whether the current browser owns all required element locks.
 function ensureCollaborativeLocks(elementIds) {
 
+    // If not connected to a collaboration backend, allow local single-user interactions.
+    if (!isCollaborationConnected()) {
+        return true;
+    }
+
     const uniqueIds = [...new Set(elementIds.filter(Boolean))];
 
     let allLocksOwned = true;
@@ -367,42 +372,39 @@ if (lock && lock.clientId === cursorId) {
 }
 
 // Finish the current collaborative lock gesture.
-// Finish the current collaborative lock gesture.
 function finishCollaborativeLockGesture() {
 
-  // Send all final drawing changes before releasing locks.
+    // Send all final drawing changes before releasing locks.
     flushPendingDrawingChanges();
 
-    // Release locks already acquired for this gesture.
-    for (const elementId of activeGestureLockIds) {
-
-        const lock = collaborativeLocks.get(elementId);
-
-        if (lock && lock.clientId === cursorId) {
-            releaseElementLock(elementId);
-        }
-    }
-
+    // Snapshot locks to release
+    const idsToRelease = [...activeGestureLockIds];
     activeGestureLockIds.clear();
 
-    // Handle requests that were initiated but not yet used.
-    for (const elementId of pendingLockGestureIds) {
-
-        const lock = collaborativeLocks.get(elementId);
-
-        // Approval already arrived: release immediately.
-        if (lock && lock.clientId === cursorId) {
-
-            releaseElementLock(elementId);
-
-        } else if (pendingLockRequests.has(elementId)) {
-
-            // Approval hasn't arrived: release when it does.
-            releaseAfterGrant.add(elementId);
-        }
-    }
-
+    const pendingToRelease = [...pendingLockGestureIds];
     pendingLockGestureIds.clear();
+
+    // Small delay (150ms) to ensure drawing delta database transaction on backend
+    // completes before the lock is removed from RoomLockService.
+    setTimeout(() => {
+        // Release locks already acquired for this gesture.
+        for (const elementId of idsToRelease) {
+            const lock = collaborativeLocks.get(elementId);
+            if (lock && lock.clientId === cursorId) {
+                releaseElementLock(elementId);
+            }
+        }
+
+        // Handle requests that were initiated but not yet used.
+        for (const elementId of pendingToRelease) {
+            const lock = collaborativeLocks.get(elementId);
+            if (lock && lock.clientId === cursorId) {
+                releaseElementLock(elementId);
+            } else if (pendingLockRequests.has(elementId)) {
+                releaseAfterGrant.add(elementId);
+            }
+        }
+    }, 150);
 }
 // Handles pointerdown: starts drawing, moving elements, marquee box selection, or canvas panning.
 function handlePointerDown(event) {
@@ -418,6 +420,9 @@ function handlePointerDown(event) {
   if (isEditingText()) {
     return;
   }
+
+  // Cancel any lingering pending text edit lock request if pointerdown begins elsewhere.
+  pendingTextEditElementId = null;
 
   // Failsafe: force cleanup of any previous interaction state so interactions never stick
   if (isResizing) {
@@ -1183,6 +1188,11 @@ if (isDraggingElements) {
 // Handles double-click events and checks collaborative lock ownership.
 function handleDoubleClick(event) {
 
+    // Allow double-clicking inside the active textarea to select words without re-triggering editor launch.
+    if (isEditingText() || (event.target && event.target.tagName === 'TEXTAREA')) {
+        return;
+    }
+
     const state = getState();
     const container = canvasElements.container;
 
@@ -1213,48 +1223,74 @@ function handleDoubleClick(event) {
     ) {
         return;
     }
-// Check whether another collaborator currently owns this element.
-const currentLock = collaborativeLocks.get(hitElement.id);
 
-if (currentLock && currentLock.clientId !== cursorId) {
-    console.log(
-        "[Lock] Another collaborator owns this element:",
-        hitElement.id
-    );
-    return;
-}
+    // Check whether another collaborator currently owns this element.
+    const currentLock = collaborativeLocks.get(hitElement.id);
 
-// Remember which element we want to edit.
-pendingTextEditElementId = hitElement.id;
+    if (currentLock && currentLock.clientId !== cursorId) {
+        console.warn(
+            "[Lock] Another collaborator owns this element:",
+            hitElement.id
+        );
+        pendingTextEditElementId = null;
+        return;
+    }
 
-// Request or verify ownership before opening the editor.
-if (!ensureCollaborativeLocks([hitElement.id])) {
+    // Helper to launch the inline text editor with lock retention and collaborator notifications.
+    function launchEditor(element) {
+        activeGestureLockIds.add(element.id);
+        setSelectedElementIds([element.id]);
+
+        // Broadcast editing status to other collaborators
+        sendSelectionUpdate(
+            currentUserName,
+            cursorId,
+            [element.id],
+            [element.id]
+        );
+
+        startTextEditor({
+            existingElement: element,
+            onClose: () => {
+                sendSelectionUpdate(
+                    currentUserName,
+                    cursorId,
+                    Object.keys(getState().selectedElementIds),
+                    []
+                );
+                finishCollaborativeLockGesture();
+            }
+        });
+    }
+
+    // In single-user mode (no active collaboration connection), open editor immediately.
+    if (!isCollaborationConnected()) {
+        pendingTextEditElementId = null;
+        launchEditor(hitElement);
+        return;
+    }
+
+    // If this client already owns the lock, open the editor immediately.
+    if (currentLock && currentLock.clientId === cursorId) {
+        pendingTextEditElementId = null;
+        const timerId = lockReservationTimers.get(hitElement.id);
+        if (timerId) {
+            clearTimeout(timerId);
+            lockReservationTimers.delete(hitElement.id);
+        }
+        launchEditor(hitElement);
+        return;
+    }
+
+    // Remember which element we want to edit while waiting for backend lock approval.
+    pendingTextEditElementId = hitElement.id;
+
+    // Request ownership from backend.
+    ensureCollaborativeLocks([hitElement.id]);
     console.log(
         "[Lock] Waiting for permission to edit:",
         hitElement.id
     );
-    return;
-}
-
-// Lock is already owned, so no pending request is needed.
-pendingTextEditElementId = null;
-
-// Keep the collaborative lock active throughout text editing.
-activeGestureLockIds.add(hitElement.id);
-
-    // Select the line or arrow before editing its label.
-    if (
-        hitElement.type === 'line' ||
-        hitElement.type === 'arrow'
-    ) {
-        setSelectedElementIds([hitElement.id]);
-    }
-
-    // Open the editor and release the lock when editing finishes.
-    startTextEditor({
-        existingElement: hitElement,
-        onClose: finishCollaborativeLockGesture
-    });
 }
 
 // Handles context menu (right-click): selects clicked element and displays layer/object action menu.
@@ -1289,6 +1325,9 @@ function handleContextMenu(event) {
 // Handles wheel events: pointer-centered zoom (Ctrl+Wheel / Pinch) and canvas panning (Wheel / Trackpad).
 function handleWheel(event) {
   event.preventDefault();
+  if (isEditingText()) {
+    commitTextEditor();
+  }
   const state = getState();
 
   if (event.ctrlKey || event.metaKey) {
@@ -1914,73 +1953,95 @@ console.log("[Editing Debug] Received:", {
 
         if (message.clientId === cursorId) {
 
-    pendingLockRequests.delete(message.elementId);
-    deniedLockRequests.delete(message.elementId);
+            pendingLockRequests.delete(message.elementId);
+            deniedLockRequests.delete(message.elementId);
 
-    releaseAfterGrant.delete(message.elementId);
+            // If gesture ended before lock grant arrived, release it immediately.
+            if (releaseAfterGrant.has(message.elementId)) {
+                releaseAfterGrant.delete(message.elementId);
+                if (pendingTextEditElementId === message.elementId) {
+                    pendingTextEditElementId = null;
+                }
+                releaseElementLock(message.elementId);
+                notify();
+                return;
+            }
 
-    // Clear any previous reservation timer.
-    const existingTimer = lockReservationTimers.get(
-        message.elementId
-    );
+            // Clear any previous reservation timer.
+            const existingTimer = lockReservationTimers.get(message.elementId);
+            if (existingTimer) {
+                clearTimeout(existingTimer);
+            }
 
-    if (existingTimer) {
-        clearTimeout(existingTimer);
-    }
+            // Give the user 15 seconds to begin editing.
+            const timerId = setTimeout(() => {
+                const currentLock = collaborativeLocks.get(message.elementId);
 
-    // Give the user 15 seconds to begin editing.
-    const timerId = setTimeout(() => {
+                // Release only if this browser still owns the lock
+                // and has not started an editing gesture.
+                if (
+                    currentLock?.clientId === cursorId &&
+                    !activeGestureLockIds.has(message.elementId)
+                ) {
+                    releaseElementLock(message.elementId);
+                }
 
-        const currentLock = collaborativeLocks.get(
-            message.elementId
-        );
+                lockReservationTimers.delete(message.elementId);
+            }, 15000);
 
-        // Release only if this browser still owns the lock
-        // and has not started an editing gesture.
-        if (
-            currentLock?.clientId === cursorId &&
-            !activeGestureLockIds.has(message.elementId)
-        ) {
-            releaseElementLock(message.elementId);
+            lockReservationTimers.set(message.elementId, timerId);
+
+            // Open the text editor once this browser receives the lock.
+            if (pendingTextEditElementId === message.elementId) {
+
+                const state = getState();
+                const element = state.elements.find(el => el.id === message.elementId);
+
+                pendingTextEditElementId = null;
+
+                if (element) {
+                    // Cancel idle reservation timer while actively editing
+                    const resTimer = lockReservationTimers.get(message.elementId);
+                    if (resTimer) {
+                        clearTimeout(resTimer);
+                        lockReservationTimers.delete(message.elementId);
+                    }
+
+                    // Keep the lock active throughout text editing.
+                    activeGestureLockIds.add(element.id);
+
+                    // Select the element before editing
+                    setSelectedElementIds([element.id]);
+
+                    // Broadcast editing status to other collaborators
+                    sendSelectionUpdate(
+                        currentUserName,
+                        cursorId,
+                        [element.id],
+                        [element.id]
+                    );
+
+                    startTextEditor({
+                        existingElement: element,
+                        onClose: () => {
+                            sendSelectionUpdate(
+                                currentUserName,
+                                cursorId,
+                                Object.keys(getState().selectedElementIds),
+                                []
+                            );
+                            finishCollaborativeLockGesture();
+                        }
+                    });
+                }
+            }
+        } else {
+            // Another collaborator acquired the lock
+            if (pendingTextEditElementId === message.elementId) {
+                console.warn("[Lock] Another collaborator acquired the lock before us:", message.elementId);
+                pendingTextEditElementId = null;
+            }
         }
-
-        lockReservationTimers.delete(message.elementId);
-
-    }, 15000);
-
-    lockReservationTimers.set(message.elementId, timerId);
-
-    // Open the text editor once this browser receives the lock.
-if (pendingTextEditElementId === message.elementId) {
-
-    const state = getState();
-
-    const element = state.elements.find(
-        el => el.id === message.elementId
-    );
-
-    pendingTextEditElementId = null;
-
-    if (element) {
-
-        // Keep the lock active throughout text editing.
-        activeGestureLockIds.add(element.id);
-
-        // Select the line or arrow before editing its label.
-        if (
-            element.type === "line" ||
-            element.type === "arrow"
-        ) {
-            setSelectedElementIds([element.id]);
-        }
-
-        startTextEditor({
-            existingElement: element,
-            onClose: finishCollaborativeLockGesture
-        });
-    }
-}
-}
 
     } else if (message.action === "UNLOCKED") {
 
@@ -1995,8 +2056,15 @@ if (pendingTextEditElementId === message.elementId) {
 
             pendingLockRequests.delete(message.elementId);
             deniedLockRequests.add(message.elementId);
-            pendingLockRequests.delete(message.elementId);
             releaseAfterGrant.delete(message.elementId);
+
+            if (pendingTextEditElementId === message.elementId) {
+                console.warn(
+                    "[Lock] Lock request denied for element:",
+                    message.elementId
+                );
+                pendingTextEditElementId = null;
+            }
 
             console.warn(
                 "[Lock] Another collaborator already owns this shape:",

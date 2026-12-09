@@ -8,6 +8,7 @@ import { getState, addElement, updateElement, setSelectedElementIds, recordSnaps
 import { createElement } from '../../core/element-factory.js';
 import { canvasElements } from '../../core/viewport.js';
 import { getFontString, measureText } from '../drawing/text.js';
+import { getLineMidpoint } from '../drawing/label-renderer.js';
 import { onShapeCommitted } from '../tools/tool-manager.js';
 
 // Holds a reference to the active textarea DOM element while editing.
@@ -44,9 +45,8 @@ export function getEditingElementId() {
 }
 
 // Automatically recalculates and applies width and height to the active textarea.
-// The transparent textarea is exactly the rendered text size, just like Excalidraw's
-// inline editor. It has no border, padding, or visible background.
-function autoResizeEditor(textarea, fontSize, fontFamily, lineHeight, zoom) {
+// The transparent textarea is sized to match the rendered text, with padding added for line labels.
+function autoResizeEditor(textarea, fontSize, fontFamily, lineHeight, zoom, isLineLabel = false) {
   // Use a trailing space if value ends with newline so height expands immediately.
   let text = textarea.value;
   if (!text) {
@@ -60,8 +60,16 @@ function autoResizeEditor(textarea, fontSize, fontFamily, lineHeight, zoom) {
   const scaledHeight = measured.height * zoom;
   const lineH = Math.ceil(fontSize * lineHeight * zoom);
 
-  const contentWidth = Math.max(Math.ceil(scaledWidth), Math.ceil(fontSize * zoom * 0.6));
-  const contentHeight = Math.max(Math.ceil(scaledHeight), lineH);
+  let contentWidth = Math.max(Math.ceil(scaledWidth), Math.ceil(fontSize * zoom * 0.6));
+  let contentHeight = Math.max(Math.ceil(scaledHeight), lineH);
+
+  if (isLineLabel) {
+    // Add pill padding for line and arrow labels
+    const padX = Math.round(16 * zoom);
+    const padY = Math.round(4 * zoom);
+    contentWidth += padX;
+    contentHeight += padY;
+  }
 
   textarea.style.width = `${contentWidth}px`;
   textarea.style.height = `${contentHeight}px`;
@@ -97,65 +105,84 @@ export function startTextEditor({
     ? (existingElement.label || '')
     : (isEditingExisting ? (existingElement.text || '') : '');
 
+  // Calculate coordinates and horizontal anchor point:
   let initialX, initialY;
+  let anchorX;
+
   if (isLineLabel) {
-    // Position the editor at the line midpoint.
-    if (existingElement.points && existingElement.points.length >= 2) {
-      const mid = Math.floor((existingElement.points.length - 1) / 2);
-      const p1 = existingElement.points[mid];
-      const p2 = existingElement.points[mid + 1];
-      initialX = existingElement.x + (p1[0] + p2[0]) / 2;
-      initialY = existingElement.y + (p1[1] + p2[1]) / 2;
+    const mid = getLineMidpoint(existingElement);
+    initialX = mid.x;
+    initialY = mid.y;
+    anchorX = mid.x;
+  } else if (isEditingExisting) {
+    initialX = existingElement.x;
+    initialY = existingElement.y;
+    const align = existingElement.textAlign || 'left';
+    if (align === 'center') {
+      anchorX = existingElement.x + existingElement.width / 2;
+    } else if (align === 'right') {
+      anchorX = existingElement.x + existingElement.width;
     } else {
-      initialX = existingElement.x + existingElement.width / 2;
-      initialY = existingElement.y + existingElement.height / 2;
+      anchorX = existingElement.x;
     }
   } else {
-    initialX = isEditingExisting ? existingElement.x : sceneX;
-    initialY = isEditingExisting ? existingElement.y : sceneY;
+    // New text element: sceneX is the clicked anchor
+    initialX = sceneX;
+    initialY = sceneY;
+    anchorX = sceneX;
   }
 
   const fontSize    = isLineLabel ? (existingElement.labelFontSize || 14)
                     : isEditingExisting ? (existingElement.fontSize || 20)
                     : (state.elementProperties.fontSize || 20);
-  const fontFamily  = isEditingExisting ? (existingElement.fontFamily || 1) : (state.elementProperties.fontFamily || 1);
+  const fontFamily  = isLineLabel ? 2
+                    : isEditingExisting ? (existingElement.fontFamily || 1)
+                    : (state.elementProperties.fontFamily || 1);
   const lineHeight  = isLineLabel ? 1.25
                     : isEditingExisting ? (existingElement.lineHeight || 1.25)
                     : (state.elementProperties.lineHeight || 1.25);
   const textAlign   = isLineLabel ? 'center'
-                    : isEditingExisting ? (existingElement.textAlign || 'left') : (state.elementProperties.textAlign || 'left');
-  let strokeColor = isEditingExisting ? (existingElement.strokeColor || '#1e1e24') : (state.elementProperties.strokeColor || '#1e1e24');
+                    : isEditingExisting ? (existingElement.textAlign || 'left')
+                    : (state.elementProperties.textAlign || 'left');
+  const opacity     = isEditingExisting
+                    ? (existingElement.opacity !== undefined ? existingElement.opacity : 100)
+                    : (state.elementProperties.opacity !== undefined ? state.elementProperties.opacity : 100);
 
-  // The light-theme default charcoal is unreadable on this app's dark canvas.
-  // Preserve every intentional custom colour, but use the dark-theme foreground
-  // when the untouched default is being edited or created in dark mode.
+  const strokeColor = isLineLabel
+                    ? (existingElement.labelColor || existingElement.strokeColor || '#1e1e24')
+                    : isEditingExisting
+                    ? (existingElement.strokeColor || '#1e1e24')
+                    : (state.elementProperties.strokeColor || '#1e1e24');
+
+  // Display color on textarea overlay (ensure readability in dark mode without corrupting element's original color)
   const isDarkTheme = document.documentElement.dataset.theme === 'dark';
+  let displayColor = strokeColor;
   if (isDarkTheme && strokeColor.toLowerCase() === '#1e1e24') {
-    strokeColor = '#eceae5';
+    displayColor = '#eceae5';
   }
 
   activeEditConfig = {
     sceneX: initialX,
     sceneY: initialY,
+    anchorX,
     fontSize,
     fontFamily,
     lineHeight,
     textAlign,
     strokeColor,
+    opacity,
     existingElement,
     isLineLabel
   };
 
   // Convert scene coordinates to canvas container pixel positions.
   const zoom = state.viewport.zoom;
-  const canvasPixelX = (initialX + state.viewport.scrollX) * zoom;
-  // For line labels, offset upward by half the font size so the editor sits above the midpoint.
-  const labelYOffset = activeEditConfig.isLineLabel ? -(fontSize * zoom) / 2 : 0;
-  const canvasPixelY = (initialY + state.viewport.scrollY) * zoom + labelYOffset;
+  const canvasPixelX = ((isLineLabel ? initialX : anchorX) + state.viewport.scrollX) * zoom;
+  const canvasPixelY = (initialY + state.viewport.scrollY) * zoom;
 
   // Create the textarea overlay element.
   const textarea = document.createElement('textarea');
-  textarea.className = 'canvas-text-editor';
+  textarea.className = isLineLabel ? 'canvas-text-editor canvas-text-editor-label' : 'canvas-text-editor';
   textarea.value = initialText;
   textarea.spellcheck = false;
   textarea.autocomplete = 'off';
@@ -172,38 +199,54 @@ export function startTextEditor({
   textarea.style.top = `${canvasPixelY}px`;
   textarea.style.font = getFontString(scaledFontSize, fontFamily);
   textarea.style.lineHeight = `${lineHeight}`;
-  textarea.style.color = strokeColor;
+  textarea.style.color = displayColor;
+  textarea.style.opacity = `${opacity / 100}`;
   textarea.style.textAlign = textAlign;
 
-  // For new text elements with center/right alignment, the canvas will render
-  // text anchored at the clicked point. Use CSS transform so the textarea box
-  // expands symmetrically from that anchor instead of always growing rightward.
-  if (!isEditingExisting && !isLineLabel) {
+  if (isLineLabel) {
+    textarea.style.transformOrigin = 'center center';
+    textarea.style.transform = 'translate(-50%, -50%)';
+    textarea.style.padding = `${Math.round(2 * zoom)}px ${Math.round(8 * zoom)}px`;
+  } else {
     if (textAlign === 'center') {
-      textarea.style.transformOrigin = 'top left';
+      textarea.style.transformOrigin = 'top center';
       textarea.style.transform = 'translateX(-50%)';
     } else if (textAlign === 'right') {
-      textarea.style.transformOrigin = 'top left';
+      textarea.style.transformOrigin = 'top right';
       textarea.style.transform = 'translateX(-100%)';
+    } else {
+      textarea.style.transformOrigin = 'top left';
+      textarea.style.transform = '';
     }
   }
 
   // Initial sizing.
-  autoResizeEditor(textarea, fontSize, fontFamily, lineHeight, zoom);
+  autoResizeEditor(textarea, fontSize, fontFamily, lineHeight, zoom, isLineLabel);
 
   // Resize automatically as the user types.
-  textarea.addEventListener('input', () => {
-    autoResizeEditor(textarea, fontSize, fontFamily, lineHeight, zoom);
-  });
+textarea.addEventListener('input', () => {
+  
+
+  autoResizeEditor(textarea, fontSize, fontFamily, lineHeight, zoom);
+});
+
+
 
   // Handle hotkeys: Escape to cancel, Ctrl+Enter or Cmd+Enter to commit immediately.
+  // For line labels, plain Enter also commits.
   textarea.addEventListener('keydown', event => {
     if (event.key === 'Escape') {
       event.preventDefault();
       cancelTextEditor();
-    } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
-      event.preventDefault();
-      commitTextEditor();
+    } else if (event.key === 'Enter') {
+      if (event.ctrlKey || event.metaKey) {
+        event.preventDefault();
+        commitTextEditor();
+      } else if (isLineLabel && !event.shiftKey) {
+        // Plain enter commits single-line label
+        event.preventDefault();
+        commitTextEditor();
+      }
     }
   });
 
@@ -263,27 +306,36 @@ export function commitTextEditor() {
         setSelectedElementIds([config.existingElement.id]);
       } else {
         // ── Regular text element editing ──
-        if (config.existingElement.text !== textValue) {
+        let elementX = config.anchorX !== undefined ? config.anchorX : config.sceneX;
+        if (config.textAlign === 'center') {
+          elementX = config.anchorX - measured.width / 2;
+        } else if (config.textAlign === 'right') {
+          elementX = config.anchorX - measured.width;
+        }
+
+        const el = config.existingElement;
+        if (el.text !== textValue || el.x !== elementX || el.width !== measured.width || el.height !== measured.height) {
           recordSnapshot(getState());
         }
+
         updateElement(config.existingElement.id, {
           text: textValue,
+          x: elementX,
           width: measured.width,
           height: measured.height,
           strokeColor: config.strokeColor,
+          opacity: config.opacity !== undefined ? config.opacity : 100,
           isDeleted: false
         });
         setSelectedElementIds([config.existingElement.id]);
       }
     } else {
-      // Create and commit a new text element.
-      // For center/right aligned text, config.sceneX is the anchor point, not the left edge.
-      // Adjust element.x so the text renders anchored at where the user clicked.
-      let elementX = config.sceneX;
+      // ── Create and commit a new text element ──
+      let elementX = config.anchorX !== undefined ? config.anchorX : config.sceneX;
       if (config.textAlign === 'center') {
-        elementX = config.sceneX - measured.width / 2;
+        elementX = config.anchorX - measured.width / 2;
       } else if (config.textAlign === 'right') {
-        elementX = config.sceneX - measured.width;
+        elementX = config.anchorX - measured.width;
       }
 
       const newElement = createElement('text', {
@@ -296,7 +348,8 @@ export function commitTextEditor() {
         fontFamily: config.fontFamily,
         lineHeight: config.lineHeight,
         textAlign: config.textAlign,
-        strokeColor: config.strokeColor
+        strokeColor: config.strokeColor,
+        opacity: config.opacity !== undefined ? config.opacity : 100
       });
 
       addElement(newElement);
@@ -309,12 +362,18 @@ export function commitTextEditor() {
     // If an existing text element was edited to be completely blank, mark it deleted.
     // For line labels, just clear the label (don't delete the line).
     if (config.isLineLabel) {
-      updateElement(config.existingElement.id, { label: '' });
+      if (config.existingElement.label) {
+        recordSnapshot(getState());
+        updateElement(config.existingElement.id, { label: '' });
+      }
     } else {
       recordSnapshot(getState());
       updateElement(config.existingElement.id, { isDeleted: true });
       setSelectedElementIds([]);
     }
+  } else if (!config || !config.existingElement) {
+    // Brand new text editor abandoned while empty: switch back to selection
+    onShapeCommitted();
   }
 
   // Clean up and remove the DOM element.
@@ -327,15 +386,13 @@ export function commitTextEditor() {
   activeEditConfig = null;
   isCommitting = false;
 
-
   // Notify main.js that text editing has finished.
-const closeCallback = activeEditorCloseCallback;
+  const closeCallback = activeEditorCloseCallback;
+  activeEditorCloseCallback = null;
 
-activeEditorCloseCallback = null;
-
-if (typeof closeCallback === 'function') {
+  if (typeof closeCallback === 'function') {
     closeCallback();
-}
+  }
 }
 
 // Cancels the current editing session without saving changes.
@@ -358,13 +415,12 @@ export function cancelTextEditor() {
   isCommitting = false;
 
   // Notify main.js that text editing has finished.
-const closeCallback = activeEditorCloseCallback;
+  const closeCallback = activeEditorCloseCallback;
+  activeEditorCloseCallback = null;
 
-activeEditorCloseCallback = null;
-
-if (typeof closeCallback === 'function') {
+  if (typeof closeCallback === 'function') {
     closeCallback();
-}
+  }
 
   // If cancelling a brand-new text element (not editing existing), switch back to selection.
   if (wasNewElement) {
