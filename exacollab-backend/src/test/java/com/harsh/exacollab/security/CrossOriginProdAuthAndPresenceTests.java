@@ -182,8 +182,9 @@ class CrossOriginProdAuthAndPresenceTests {
             assertTrue(regCookies.contains("SameSite=None"));
             assertTrue(regCookies.contains("Secure"));
             assertTrue(regCookies.contains("HttpOnly"));
+            assertTrue(regCookies.contains("Partitioned"));
 
-            // 2. Fetch CSRF and verify XSRF-TOKEN ALSO uses SameSite=None; Secure for cross-site browser storage.
+            // 2. Fetch CSRF and verify XSRF-TOKEN ALSO uses SameSite=None; Secure; Partitioned for cross-site browser storage.
             MvcResult csrfRes = mockMvc.perform(get("/api/auth/csrf")
                             .with(req -> {
                                 req.setSecure(true);
@@ -194,10 +195,14 @@ class CrossOriginProdAuthAndPresenceTests {
                     .andExpect(header().exists("X-XSRF-TOKEN"))
                     .andReturn();
 
+            String csrfCookies = String.join("\n", csrfRes.getResponse().getHeaders(HttpHeaders.SET_COOKIE));
+            assertTrue(csrfCookies.contains("XSRF-TOKEN="));
+            assertTrue(csrfCookies.contains("SameSite=None"));
+            assertTrue(csrfCookies.contains("Secure"));
+            assertTrue(csrfCookies.contains("Partitioned"));
+
             Cookie xsrfCookie = csrfRes.getResponse().getCookie("XSRF-TOKEN");
             assertNotNull(xsrfCookie);
-            assertEquals("None", xsrfCookie.getAttribute("SameSite"));
-            assertTrue(xsrfCookie.getSecure());
             String xsrfHeader = csrfRes.getResponse().getHeader("X-XSRF-TOKEN");
             assertNotNull(xsrfHeader);
 
@@ -221,6 +226,56 @@ class CrossOriginProdAuthAndPresenceTests {
             String loginCookies = String.join("\n", loginRes.getResponse().getHeaders(HttpHeaders.SET_COOKIE));
             assertTrue(loginCookies.contains("SameSite=None"));
             assertTrue(loginCookies.contains("Secure"));
+            assertTrue(loginCookies.contains("Partitioned"));
+
+            // 3b. Stale or pre-existing auth cookie WITHOUT X-XSRF-TOKEN does NOT lock out /login or /register with 403,
+            // while failed /api/auth/me expires the stale auth cookie automatically!
+            Cookie staleCookie = new Cookie("exacollab_auth", "stale.invalid.jwt");
+            MvcResult staleMe = mockMvc.perform(get("/api/auth/me")
+                            .with(req -> {
+                                req.setSecure(true);
+                                return req;
+                            })
+                            .header("Origin", origin)
+                            .cookie(staleCookie))
+                    .andExpect(status().isUnauthorized())
+                    .andReturn();
+            String staleMeCookies = String.join("\n", staleMe.getResponse().getHeaders(HttpHeaders.SET_COOKIE));
+            assertTrue(staleMeCookies.contains("exacollab_auth="));
+            assertTrue(staleMeCookies.contains("Max-Age=0"));
+
+            mockMvc.perform(post("/api/auth/login")
+                            .with(req -> {
+                                req.setSecure(true);
+                                return req;
+                            })
+                            .header("Origin", origin)
+                            .cookie(staleCookie)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"username\":\"prod_user_1\",\"password\":\"StrongPass2026!\"}"))
+                    .andExpect(status().isOk());
+
+            mockMvc.perform(post("/api/auth/register")
+                            .with(req -> {
+                                req.setSecure(true);
+                                return req;
+                            })
+                            .header("Origin", origin)
+                            .cookie(staleCookie)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"username\":\"prod_user_2\",\"password\":\"StrongPass2026!\"}"))
+                    .andExpect(status().isCreated());
+
+            // 3c. Protected cookie-authenticated mutations STILL require valid CSRF (403 without header).
+            mockMvc.perform(post("/api/auth/ws-ticket")
+                            .with(req -> {
+                                req.setSecure(true);
+                                return req;
+                            })
+                            .header("Origin", origin)
+                            .cookie(authCookie, xsrfCookie))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.error").value("Access denied"));
 
             // 4. Simulated page refresh -> GET /api/auth/me persists session AND exposes X-XSRF-TOKEN header across /api/*.
             mockMvc.perform(get("/api/auth/me")

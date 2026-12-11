@@ -196,6 +196,9 @@ public class AuthController {
                 .sameSite(cookieSameSite)
                 .path("/api")
                 .maxAge(maxAgeSeconds);
+        if (requireHttps && "None".equalsIgnoreCase(cookieSameSite)) {
+            builder.partitioned(true);
+        }
         if (cookieDomain != null && !cookieDomain.isBlank()) {
             builder.domain(cookieDomain.trim());
         }

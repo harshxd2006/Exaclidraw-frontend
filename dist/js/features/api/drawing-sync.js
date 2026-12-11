@@ -257,6 +257,10 @@ export function sendDrawingDelta(
     deletedElementVersions = {}
 ) {
 
+    if (!currentRoomId) {
+        return;
+    }
+
     if (!stompClient || !stompClient.connected) {
         console.warn("WebSocket is not connected");
         return;

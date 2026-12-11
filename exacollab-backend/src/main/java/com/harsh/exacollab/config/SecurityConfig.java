@@ -138,9 +138,10 @@ public class SecurityConfig {
             );
         };
 
-        CookieCsrfTokenRepository csrfRepository = CookieCsrfTokenRepository.withHttpOnlyFalse();
-        csrfRepository.setCookiePath("/");
-        csrfRepository.setCookieCustomizer(cookie -> {
+        CookieCsrfTokenRepository delegateCsrfRepo = CookieCsrfTokenRepository.withHttpOnlyFalse();
+        delegateCsrfRepo.setCookiePath("/");
+        final boolean partitionedCrossSite = requireHttps && "None".equalsIgnoreCase(cookieSameSite);
+        delegateCsrfRepo.setCookieCustomizer(cookie -> {
             cookie.httpOnly(false)
                     .secure(requireHttps)
                     .sameSite(cookieSameSite);
@@ -149,16 +150,50 @@ public class SecurityConfig {
             }
         });
 
+        org.springframework.security.web.csrf.CsrfTokenRepository csrfRepository = partitionedCrossSite
+                ? new org.springframework.security.web.csrf.CsrfTokenRepository() {
+                    @Override
+                    public CsrfToken generateToken(HttpServletRequest request) {
+                        return delegateCsrfRepo.generateToken(request);
+                    }
+
+                    @Override
+                    public void saveToken(CsrfToken token, HttpServletRequest request, HttpServletResponse response) {
+                        String tokenValue = token != null ? token.getToken() : "";
+                        org.springframework.http.ResponseCookie.ResponseCookieBuilder builder =
+                                org.springframework.http.ResponseCookie.from("XSRF-TOKEN", tokenValue)
+                                        .httpOnly(false)
+                                        .secure(requireHttps)
+                                        .sameSite(cookieSameSite)
+                                        .partitioned(true)
+                                        .path("/")
+                                        .maxAge(token == null ? 0L : -1L);
+                        if (cookieDomain != null && !cookieDomain.isBlank()) {
+                            builder.domain(cookieDomain.trim());
+                        }
+                        response.addHeader(HttpHeaders.SET_COOKIE, builder.build().toString());
+                    }
+
+                    @Override
+                    public CsrfToken loadToken(HttpServletRequest request) {
+                        return delegateCsrfRepo.loadToken(request);
+                    }
+                }
+                : delegateCsrfRepo;
+
         CsrfTokenRequestAttributeHandler requestHandler = new CsrfTokenRequestAttributeHandler();
         requestHandler.setCsrfRequestAttributeName(null);
 
-        // Enforce CSRF protection on all state-changing requests authenticated via the browser auth cookie.
+        // Enforce CSRF protection on all state-changing requests authenticated via the browser auth cookie,
+        // while allowing credential-based /api/auth/login and /api/auth/register (JSON + CORS preflight guarded)
+        // so stale or pre-existing auth cookies cannot cause a 403 lockout.
         RequestMatcher csrfMatcher = request -> {
             if (!CsrfFilter.DEFAULT_CSRF_MATCHER.matches(request)) {
                 return false;
             }
             String path = request.getRequestURI();
-            if (path != null && (path.equals("/ws") || path.startsWith("/ws/"))) {
+            if (path != null && (path.equals("/ws") || path.startsWith("/ws/")
+                    || path.equals("/api/auth/login") || path.equals("/api/auth/register"))) {
                 return false;
             }
             return resolveCookieValue(request, authCookieName) != null;
@@ -212,7 +247,15 @@ public class SecurityConfig {
                 .addFilterBefore(new HttpsEnforcementFilter(requireHttps), SecurityContextHolderFilter.class)
                 .addFilterAfter(new CsrfCookieExposureFilter(), CsrfFilter.class)
                 .addFilterBefore(
-                        new CookieJwtAuthenticationFilter(authCookieName, headerTokenResolver, decoder, jwtAuthConverter),
+                        new CookieJwtAuthenticationFilter(
+                                authCookieName,
+                                requireHttps,
+                                cookieSameSite,
+                                cookieDomain,
+                                headerTokenResolver,
+                                decoder,
+                                jwtAuthConverter
+                        ),
                         BearerTokenAuthenticationFilter.class
                 );
 
@@ -235,16 +278,25 @@ public class SecurityConfig {
 
     private static final class CookieJwtAuthenticationFilter extends OncePerRequestFilter {
         private final String authCookieName;
+        private final boolean requireHttps;
+        private final String cookieSameSite;
+        private final String cookieDomain;
         private final BearerTokenResolver headerTokenResolver;
         private final JwtDecoder jwtDecoder;
         private final Converter<Jwt, AbstractAuthenticationToken> jwtAuthConverter;
 
         private CookieJwtAuthenticationFilter(
                 String authCookieName,
+                boolean requireHttps,
+                String cookieSameSite,
+                String cookieDomain,
                 BearerTokenResolver headerTokenResolver,
                 JwtDecoder jwtDecoder,
                 Converter<Jwt, AbstractAuthenticationToken> jwtAuthConverter) {
             this.authCookieName = authCookieName;
+            this.requireHttps = requireHttps;
+            this.cookieSameSite = cookieSameSite;
+            this.cookieDomain = cookieDomain;
             this.headerTokenResolver = headerTokenResolver;
             this.jwtDecoder = jwtDecoder;
             this.jwtAuthConverter = jwtAuthConverter;
@@ -267,10 +319,28 @@ public class SecurityConfig {
                         }
                     } catch (JwtException | AuthenticationException | IllegalArgumentException ex) {
                         SecurityContextHolder.clearContext();
+                        expireAuthCookie(response);
                     }
                 }
             }
             filterChain.doFilter(request, response);
+        }
+
+        private void expireAuthCookie(HttpServletResponse response) {
+            org.springframework.http.ResponseCookie.ResponseCookieBuilder builder =
+                    org.springframework.http.ResponseCookie.from(authCookieName, "")
+                            .httpOnly(true)
+                            .secure(requireHttps)
+                            .sameSite(cookieSameSite)
+                            .path("/api")
+                            .maxAge(0L);
+            if (requireHttps && "None".equalsIgnoreCase(cookieSameSite)) {
+                builder.partitioned(true);
+            }
+            if (cookieDomain != null && !cookieDomain.isBlank()) {
+                builder.domain(cookieDomain.trim());
+            }
+            response.addHeader(HttpHeaders.SET_COOKIE, builder.build().toString());
         }
     }
 

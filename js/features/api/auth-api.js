@@ -6,6 +6,7 @@ const CSRF_COOKIE_NAME = "XSRF-TOKEN";
 const CSRF_HEADER_NAME = "X-XSRF-TOKEN";
 
 let inMemoryCsrfToken = "";
+let csrfFetchPromise = null;
 
 // Purge any legacy client-stored JWT from pre-R4 sessions.
 try {
@@ -70,26 +71,41 @@ export function getCurrentCsrfToken() {
     return readCookie(CSRF_COOKIE_NAME) || inMemoryCsrfToken || "";
 }
 
-export async function ensureCsrfToken() {
-    const existing = getCurrentCsrfToken();
-    if (existing) {
-        return existing;
+export async function ensureCsrfToken(forceRefresh = false) {
+    if (!forceRefresh) {
+        const existing = getCurrentCsrfToken();
+        if (existing) {
+            return existing;
+        }
+    } else {
+        inMemoryCsrfToken = "";
     }
 
-    const response = await fetch(`${API_BASE_URL}/auth/csrf`, {
-        method: "GET",
-        credentials: "include"
-    });
-    const data = await response.json().catch(() => null);
-    captureCsrfFromResponse(response, data);
-    return getCurrentCsrfToken();
+    if (!csrfFetchPromise) {
+        csrfFetchPromise = (async () => {
+            try {
+                const response = await fetch(`${API_BASE_URL}/auth/csrf`, {
+                    method: "GET",
+                    credentials: "include"
+                });
+                const data = await response.json().catch(() => null);
+                captureCsrfFromResponse(response, data);
+                return getCurrentCsrfToken();
+            } finally {
+                csrfFetchPromise = null;
+            }
+        })();
+    }
+
+    return csrfFetchPromise;
 }
 
 export async function apiFetch(url, options = {}) {
     const method = (options.method || "GET").toUpperCase();
     const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+    const { _csrfRetried = false, ...fetchOptions } = options;
 
-    const headers = { ...(options.headers || {}) };
+    const headers = { ...(fetchOptions.headers || {}) };
     if (isMutating && !headers[CSRF_HEADER_NAME]) {
         const csrfToken = await ensureCsrfToken();
         if (csrfToken) {
@@ -98,12 +114,31 @@ export async function apiFetch(url, options = {}) {
     }
 
     const response = await fetch(url, {
-        ...options,
+        ...fetchOptions,
         credentials: "include",
         headers
     });
 
     captureCsrfFromResponse(response);
+
+    // If CSRF cookie rotated or mismatched on a mutating call, refresh CSRF once and retry.
+    if (isMutating && !_csrfRetried && response.status === 403) {
+        const errBody = await response.clone().json().catch(() => null);
+        if (!errBody?.error || errBody.error === "Access denied") {
+            const refreshedToken = await ensureCsrfToken(true);
+            if (refreshedToken) {
+                return apiFetch(url, {
+                    ...fetchOptions,
+                    headers: {
+                        ...(fetchOptions.headers || {}),
+                        [CSRF_HEADER_NAME]: refreshedToken
+                    },
+                    _csrfRetried: true
+                });
+            }
+        }
+    }
+
     return response;
 }
 
