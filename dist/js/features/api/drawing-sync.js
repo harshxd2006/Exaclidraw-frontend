@@ -8,6 +8,7 @@ let drawingSubscription = null;
 let snapshotSubscription = null;
 let currentRoomId = null;
 let presenceSubscription = null;
+let presenceSnapshotSubscription = null;
 let cursorSubscription = null;
 let cursorLeftSubscription = null;
 let deltaSubscription = null;
@@ -81,9 +82,22 @@ export function connectDrawingRoom(
                 }
             );
 
-            // Listen for online-user updates.
+            // Listen for live online-user updates.
     presenceSubscription = stompClient.subscribe(
         `/topic/rooms/${roomId}/presence`,
+        (frame) => {
+
+            const usernames = JSON.parse(frame.body);
+
+            if (onPresenceReceived) {
+                onPresenceReceived(usernames);
+            }
+        }
+    );
+
+        // Fetch guaranteed initial online-user snapshot on subscribe (avoids join/subscribe race).
+    presenceSnapshotSubscription = stompClient.subscribe(
+        `/app/rooms/${roomId}/presence`,
         (frame) => {
 
             const usernames = JSON.parse(frame.body);
@@ -206,16 +220,19 @@ export function connectDrawingRoom(
         },
 
         onWebSocketClose: async (event) => {
-            if (event && event.code === 4003) {
+            if (event && (event.code === 4003 || event.code === 4401 || event.code === 4403)) {
                 if (stompClient) {
                     stompClient.reconnectDelay = 0;
                     await stompClient.deactivate().catch(() => {});
                 }
                 currentRoomId = null;
                 if (onAuthError) {
-                    const err = new Error(event.reason || "You were removed from this room by the owner.");
-                    err.status = 403;
-                    err.evicted = true;
+                    const defaultMsg = event.code === 4401
+                        ? "Your session has expired or was signed out. Please sign in again."
+                        : "You no longer have access to this room.";
+                    const err = new Error(event.reason || defaultMsg);
+                    err.status = event.code === 4401 ? 401 : 403;
+                    err.evicted = event.code === 4003;
                     onAuthError(err);
                 }
             }
@@ -275,6 +292,11 @@ export async function disconnectDrawingRoom() {
     if (presenceSubscription) {
         presenceSubscription.unsubscribe();
         presenceSubscription = null;
+    }
+
+    if (presenceSnapshotSubscription) {
+        presenceSnapshotSubscription.unsubscribe();
+        presenceSnapshotSubscription = null;
     }
 
     if (cursorSubscription) {

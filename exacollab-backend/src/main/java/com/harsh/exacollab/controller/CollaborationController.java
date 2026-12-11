@@ -274,6 +274,18 @@ public class CollaborationController {
         return emptyDrawing;
     }
 
+    @SubscribeMapping("/rooms/{roomId}/presence")
+    public List<String> subscribeRoomPresence(
+            @DestinationVariable @Pattern(regexp = ROOM_ID_REGEX, message = "Invalid room ID format") String roomId,
+            @Header("simpSessionId") String sessionId,
+            Principal principal) {
+
+        WsSessionRegistry.SessionInfo session = requireMemberSession(roomId, sessionId, principal);
+        wsSessionRegistry.authorizeRoom(sessionId, roomId);
+        roomPresenceService.addUser(roomId, sessionId, session.getUsername(), session.getClientId());
+        return roomPresenceService.getUsernamesInRoom(roomId);
+    }
+
     @MessageMapping("/rooms/{roomId}/join")
     public void joinRoom(
             @DestinationVariable @Pattern(regexp = ROOM_ID_REGEX, message = "Invalid room ID format") String roomId,

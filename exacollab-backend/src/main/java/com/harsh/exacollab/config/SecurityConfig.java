@@ -307,7 +307,7 @@ public class SecurityConfig {
             if (csrfToken != null) {
                 String tokenValue = csrfToken.getToken();
                 String path = request.getRequestURI();
-                if (tokenValue != null && path != null && path.startsWith("/api/auth/")) {
+                if (tokenValue != null && path != null && path.startsWith("/api/")) {
                     response.setHeader("X-XSRF-TOKEN", tokenValue);
                 }
             }

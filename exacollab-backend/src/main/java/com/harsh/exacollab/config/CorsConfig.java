@@ -35,6 +35,7 @@ public class CorsConfig {
 
         List<String> parsed = Arrays.stream((origins == null ? "" : origins).split(","))
                 .map(String::trim)
+                .map(s -> s.replaceAll("/+$", ""))
                 .filter(s -> !s.isBlank())
                 .toList();
 

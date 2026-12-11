@@ -43,10 +43,27 @@ public class RoomPresenceService {
         String safeUsername = (username == null || username.isBlank()) ? "User" : username.trim();
         String safeClientId = (clientId == null || clientId.isBlank()) ? sessionId : clientId;
 
-        users.put(sessionId, new Participant(safeUsername, safeClientId));
+        Participant participant = new Participant(safeUsername, safeClientId);
+        Participant previous = users.put(sessionId, participant);
         sessionRooms.put(sessionId, roomId);
 
-        broadcastUsers(roomId);
+        if (!participant.equals(previous)) {
+            broadcastUsers(roomId);
+        }
+    }
+
+    public List<String> getUsernamesInRoom(String roomId) {
+        if (roomId == null || roomId.isBlank()) {
+            return List.of();
+        }
+        Map<String, Participant> users = roomUsers.get(roomId);
+        if (users == null) {
+            return List.of();
+        }
+        return users.values().stream()
+                .map(Participant::username)
+                .distinct()
+                .toList();
     }
 
     private void broadcastUsers(String roomId) {

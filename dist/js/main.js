@@ -2363,19 +2363,25 @@ async function connectAuthorizedRoom(targetRoomId) {
 
     // 3. Handle online-user updates.
     (usernames) => {
+    if (!Array.isArray(usernames)) {
+        return;
+    }
 
     console.log("[Presence] Current online users:", usernames);
 
-   const countElement = document.getElementById("collaborators-count");
+    const countElement = document.getElementById("collaborators-count");
     const avatarList = document.getElementById("collaborators-list");
     const panelList = document.getElementById("collaborators-panel-list");
+    if (!countElement || !avatarList || !panelList) {
+        return;
+    }
 
     // Update online count.
     countElement.textContent = `${usernames.length} online`;
 
     // Clear previous avatars and names.
-    avatarList.innerHTML = "";
-    panelList.innerHTML = "";
+    avatarList.replaceChildren();
+    panelList.replaceChildren();
 
     // Create an avatar and a name entry for each session.
     usernames.forEach((username) => {

@@ -25,7 +25,7 @@ public class StompSecurityChannelInterceptor implements ChannelInterceptor {
             "^/topic/rooms/([a-zA-Z0-9_-]{3,80})/(drawing|presence|cursor|cursor-left|drawing-delta|selection|locks)$"
     );
     private static final Pattern APP_SUBSCRIBE_ROOM_PATTERN = Pattern.compile(
-            "^/app/rooms/([a-zA-Z0-9_-]{3,80})/drawing$"
+            "^/app/rooms/([a-zA-Z0-9_-]{3,80})/(drawing|presence)$"
     );
     private static final Pattern APP_SEND_ROOM_PATTERN = Pattern.compile(
             "^/app/rooms/([a-zA-Z0-9_-]{3,80})/(join|message|drawing-delta|cursor|selection|lock|unlock)$"
