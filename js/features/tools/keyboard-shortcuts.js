@@ -22,6 +22,7 @@ import {
   ungroupSelectedElements,
   toggleLockElement,
   lockSelectedElements,
+  setSelectedElementIds,
   getState
 } from '../../core/state.js';
 import { zoomIn, zoomOut, resetZoom, zoomToFit } from '../viewport/zoom-pan.js';
@@ -81,6 +82,25 @@ function handleKeyDown(event) {
       activeElement.isContentEditable);
 
   if (isInputActive) {
+    return;
+  }
+
+  // Handle Escape: clear active selection (when no modal dialog is open) and return to selection tool.
+  if (event.key === 'Escape') {
+    const collabModal = document.querySelector('.collab-modal-backdrop');
+    const dialogsContainer = document.getElementById('dialogs-container');
+    const isDialogOpen =
+      Boolean(collabModal) ||
+      (dialogsContainer && dialogsContainer.style.display !== 'none');
+    if (!isDialogOpen) {
+      const currentState = getState();
+      if (Object.keys(currentState.selectedElementIds || {}).length > 0) {
+        setSelectedElementIds([]);
+      }
+      if (currentState.activeTool.type !== 'selection') {
+        setTool('selection');
+      }
+    }
     return;
   }
 

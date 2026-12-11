@@ -1,6 +1,7 @@
 package com.harsh.exacollab.security;
 
 import com.harsh.exacollab.config.CorsConfig;
+import com.harsh.exacollab.config.RequestSizeLimitFilter;
 import com.harsh.exacollab.config.SecurityConfig;
 import com.harsh.exacollab.controller.AuthController;
 import com.harsh.exacollab.controller.DrawingController;
@@ -12,12 +13,15 @@ import com.harsh.exacollab.entity.RoomMember;
 import com.harsh.exacollab.entity.RoomRole;
 import com.harsh.exacollab.entity.User;
 import com.harsh.exacollab.repository.DrawingRepository;
+import com.harsh.exacollab.repository.RevokedTokenRepository;
 import com.harsh.exacollab.repository.RoomInviteRepository;
 import com.harsh.exacollab.repository.RoomMemberRepository;
 import com.harsh.exacollab.repository.RoomRepository;
 import com.harsh.exacollab.repository.RoomStateRepository;
 import com.harsh.exacollab.repository.UserRepository;
 import com.harsh.exacollab.service.DrawingService;
+import com.harsh.exacollab.service.JwtRevocationService;
+import com.harsh.exacollab.service.RateLimitService;
 import com.harsh.exacollab.service.RoomAuthorizationService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -51,10 +55,13 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @Import({
         SecurityConfig.class,
         CorsConfig.class,
+        RequestSizeLimitFilter.class,
         JwtService.class,
+        JwtRevocationService.class,
         WsTicketService.class,
         WsSessionRegistry.class,
         DrawingService.class,
+        RateLimitService.class,
         RoomAuthorizationService.class
 })
 @TestPropertySource(properties = {
@@ -74,6 +81,9 @@ class RestSecurityTests {
 
     @MockitoBean
     private UserRepository userRepository;
+
+    @MockitoBean
+    private RevokedTokenRepository revokedTokenRepository;
 
     @MockitoBean
     private DrawingRepository drawingRepository;
@@ -103,6 +113,15 @@ class RestSecurityTests {
         bobId = UUID.randomUUID();
         aliceToken = jwtService.generateToken(aliceId, "alice");
         bobToken = jwtService.generateToken(bobId, "bob");
+
+        User aliceUser = new User();
+        aliceUser.setId(aliceId);
+        aliceUser.setUsername("alice");
+        User bobUser = new User();
+        bobUser.setId(bobId);
+        bobUser.setUsername("bob");
+        when(userRepository.findById(aliceId)).thenReturn(Optional.of(aliceUser));
+        when(userRepository.findById(bobId)).thenReturn(Optional.of(bobUser));
 
         aliceDrawingId = UUID.randomUUID();
         aliceDrawing = new Drawing();

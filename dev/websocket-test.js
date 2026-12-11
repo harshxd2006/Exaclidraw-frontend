@@ -1,4 +1,5 @@
 import { Client } from "@stomp/stompjs";
+import { WS_BASE_URL } from "../js/core/config.js";
 
 const statusEl = document.getElementById("status");
 const roomEl = document.getElementById("roomId");
@@ -24,7 +25,7 @@ connectBtn.addEventListener("click", () => {
     }
 
     client = new Client({
-        brokerURL: "ws://localhost:8080/ws",
+        brokerURL: WS_BASE_URL,
 
         onConnect: () => {
             connectedRoomId = roomId;

@@ -374,23 +374,26 @@ export function commitTextEditor() {
     onShapeCommitted();
   }
 
-  // Clean up and remove the DOM element.
-  removeOutsidePointerHandler();
-  if (activeTextarea.parentNode) {
-    activeTextarea.parentNode.removeChild(activeTextarea);
-  }
-
+  // Clear editor state before DOM removal so synchronous blur events cannot double-commit or leave isEditingText() stuck.
+  const textarea = activeTextarea;
+  const closeCallback = activeEditorCloseCallback;
   activeTextarea = null;
   activeEditConfig = null;
-  isCommitting = false;
+  activeEditorCloseCallback = null;
+
+  removeOutsidePointerHandler();
+  try {
+    if (textarea.parentNode) {
+      textarea.parentNode.removeChild(textarea);
+    }
+  } finally {
+    isCommitting = false;
+  }
 
   // Trigger a repaint now that getEditingElementId() returns null so the static canvas renders the committed text.
   notify();
 
   // Notify main.js that text editing has finished.
-  const closeCallback = activeEditorCloseCallback;
-  activeEditorCloseCallback = null;
-
   if (typeof closeCallback === 'function') {
     closeCallback();
   }
@@ -398,30 +401,35 @@ export function commitTextEditor() {
 
 // Cancels the current editing session without saving changes.
 export function cancelTextEditor() {
-  if (!activeTextarea) {
+  if (!activeTextarea || isCommitting) {
     return;
   }
 
+  isCommitting = true;
+
   // Track whether we were creating a new element (not editing existing) before cleanup.
   const wasNewElement = activeEditConfig && !activeEditConfig.existingElement;
+  const textarea = activeTextarea;
+  const closeCallback = activeEditorCloseCallback;
 
-  // Remove the textarea from the DOM.
-  removeOutsidePointerHandler();
-  if (activeTextarea.parentNode) {
-    activeTextarea.parentNode.removeChild(activeTextarea);
-  }
-
+  // Clear state before removing DOM node so blur cannot re-enter commitTextEditor() and throw NotFoundError.
   activeTextarea = null;
   activeEditConfig = null;
-  isCommitting = false;
+  activeEditorCloseCallback = null;
+
+  removeOutsidePointerHandler();
+  try {
+    if (textarea.parentNode) {
+      textarea.parentNode.removeChild(textarea);
+    }
+  } finally {
+    isCommitting = false;
+  }
 
   // Trigger a repaint now that getEditingElementId() returns null so the static canvas renders the original text.
   notify();
 
   // Notify main.js that text editing has finished.
-  const closeCallback = activeEditorCloseCallback;
-  activeEditorCloseCallback = null;
-
   if (typeof closeCallback === 'function') {
     closeCallback();
   }

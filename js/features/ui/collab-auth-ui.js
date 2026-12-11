@@ -1,7 +1,7 @@
 import {
-    clearAuthSession,
     fetchCurrentUser,
     loginUser,
+    logoutUser,
     registerUser
 } from "../api/auth-api.js";
 import {
@@ -1131,7 +1131,7 @@ export async function showRoomsModal(noticeMsg = "") {
             signOutBtn.className = "collab-btn-secondary";
             signOutBtn.textContent = "Sign out";
             signOutBtn.addEventListener("click", async () => {
-                clearAuthSession();
+                await logoutUser().catch(() => {});
                 currentUser = null;
                 currentRoom = null;
                 updateTopbarLabels();

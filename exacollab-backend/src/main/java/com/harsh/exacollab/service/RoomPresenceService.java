@@ -96,6 +96,14 @@ public class RoomPresenceService {
         broadcastUsers(roomId);
     }
 
+    public boolean isSessionPresent(String roomId, String sessionId) {
+        if (roomId == null || sessionId == null) {
+            return false;
+        }
+        Map<String, Participant> users = roomUsers.get(roomId);
+        return users != null && users.containsKey(sessionId);
+    }
+
     private record Participant(String username, String clientId) {
     }
 }

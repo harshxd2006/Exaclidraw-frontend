@@ -1,11 +1,21 @@
 package com.harsh.exacollab.config;
 
+import com.harsh.exacollab.entity.User;
+import com.harsh.exacollab.repository.UserRepository;
 import com.harsh.exacollab.security.AuthenticatedUserPrincipal;
 import com.harsh.exacollab.security.JwtService;
+import com.harsh.exacollab.service.JwtRevocationService;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.Cookie;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.convert.converter.Converter;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.security.authentication.AbstractAuthenticationToken;
@@ -13,17 +23,31 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
-import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.jwt.JwtException;
+import org.springframework.security.oauth2.server.resource.InvalidBearerTokenException;
 import org.springframework.security.oauth2.server.resource.web.BearerTokenResolver;
 import org.springframework.security.oauth2.server.resource.web.DefaultBearerTokenResolver;
+import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.context.SecurityContextHolderFilter;
+import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
+import org.springframework.security.web.csrf.CsrfFilter;
+import org.springframework.security.web.csrf.CsrfToken;
+import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
+import org.springframework.security.web.util.matcher.RequestMatcher;
+import org.springframework.web.filter.OncePerRequestFilter;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 @Configuration
@@ -31,9 +55,29 @@ import java.util.List;
 public class SecurityConfig {
 
     private final JwtService jwtService;
+    private final UserRepository userRepository;
+    private final JwtRevocationService jwtRevocationService;
+    private final boolean requireHttps;
+    private final String authCookieName;
+    private final String cookieSameSite;
+    private final String cookieDomain;
 
-    public SecurityConfig(JwtService jwtService) {
+    @Autowired
+    public SecurityConfig(
+            JwtService jwtService,
+            UserRepository userRepository,
+            JwtRevocationService jwtRevocationService,
+            @Value("${app.security.require-https:false}") boolean requireHttps,
+            @Value("${app.auth.cookie.name:exacollab_auth}") String authCookieName,
+            @Value("${app.auth.cookie.same-site:Lax}") String cookieSameSite,
+            @Value("${app.auth.cookie.domain:}") String cookieDomain) {
         this.jwtService = jwtService;
+        this.userRepository = userRepository;
+        this.jwtRevocationService = jwtRevocationService;
+        this.requireHttps = requireHttps;
+        this.authCookieName = authCookieName;
+        this.cookieSameSite = cookieSameSite;
+        this.cookieDomain = cookieDomain;
     }
 
     @Bean
@@ -48,30 +92,103 @@ public class SecurityConfig {
 
     @Bean
     public BearerTokenResolver bearerTokenResolver() {
-        DefaultBearerTokenResolver resolver = new DefaultBearerTokenResolver();
-        resolver.setAllowUriQueryParameter(false);
-        resolver.setAllowFormEncodedBodyParameter(false);
-        return resolver;
+        // Strictly resolve Authorization headers here so OAuth2ResourceServer does not bypass CSRF on cookie requests.
+        DefaultBearerTokenResolver headerResolver = new DefaultBearerTokenResolver();
+        headerResolver.setAllowUriQueryParameter(false);
+        headerResolver.setAllowFormEncodedBodyParameter(false);
+        return headerResolver;
     }
 
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
         Converter<Jwt, AbstractAuthenticationToken> jwtAuthConverter = jwt -> {
-            AuthenticatedUserPrincipal principal = jwtService.parseUser(jwt);
+            AuthenticatedUserPrincipal claimedUser;
+            String jti;
+            long tokenVersion;
+            try {
+                claimedUser = jwtService.parseUser(jwt);
+                jti = jwtService.extractJti(jwt);
+                tokenVersion = jwtService.extractTokenVersion(jwt);
+            } catch (IllegalArgumentException ex) {
+                throw new InvalidBearerTokenException(ex.getMessage(), ex);
+            }
+
+            if (jwtRevocationService.isRevoked(jti)) {
+                throw new InvalidBearerTokenException("Token has been revoked");
+            }
+
+            User user = userRepository.findById(claimedUser.userId())
+                    .orElseThrow(() -> new InvalidBearerTokenException("User account does not exist"));
+
+            if (!user.isEnabled()) {
+                throw new InvalidBearerTokenException("User account is disabled");
+            }
+
+            if (tokenVersion != user.getTokenVersion()) {
+                throw new InvalidBearerTokenException("Token version invalidated");
+            }
+
+            // Always construct the authenticated principal from verified server-side DB state.
+            AuthenticatedUserPrincipal verifiedPrincipal =
+                    new AuthenticatedUserPrincipal(user.getId(), user.getUsername(), jti, tokenVersion);
             return new UsernamePasswordAuthenticationToken(
-                    principal,
+                    verifiedPrincipal,
                     jwt,
                     List.of(new SimpleGrantedAuthority("ROLE_USER"))
             );
         };
 
+        CookieCsrfTokenRepository csrfRepository = CookieCsrfTokenRepository.withHttpOnlyFalse();
+        csrfRepository.setCookiePath("/");
+        csrfRepository.setCookieCustomizer(cookie -> {
+            cookie.httpOnly(false)
+                    .secure(requireHttps)
+                    .sameSite(cookieSameSite);
+            if (cookieDomain != null && !cookieDomain.isBlank()) {
+                cookie.domain(cookieDomain.trim());
+            }
+        });
+
+        CsrfTokenRequestAttributeHandler requestHandler = new CsrfTokenRequestAttributeHandler();
+        requestHandler.setCsrfRequestAttributeName(null);
+
+        // Enforce CSRF protection on all state-changing requests authenticated via the browser auth cookie.
+        RequestMatcher csrfMatcher = request -> {
+            if (!CsrfFilter.DEFAULT_CSRF_MATCHER.matches(request)) {
+                return false;
+            }
+            String path = request.getRequestURI();
+            if (path != null && (path.equals("/ws") || path.startsWith("/ws/"))) {
+                return false;
+            }
+            return resolveCookieValue(request, authCookieName) != null;
+        };
+
+        JwtDecoder decoder = jwtDecoder();
+        BearerTokenResolver headerTokenResolver = bearerTokenResolver();
+
         http
                 .cors(Customizer.withDefaults())
-                .csrf(AbstractHttpConfigurer::disable)
+                .csrf(csrf -> csrf
+                        .csrfTokenRepository(csrfRepository)
+                        .csrfTokenRequestHandler(requestHandler)
+                        .requireCsrfProtectionMatcher(csrfMatcher)
+                )
+                .headers(headers -> {
+                    if (requireHttps) {
+                        headers.httpStrictTransportSecurity(hsts -> hsts
+                                .includeSubDomains(true)
+                                .maxAgeInSeconds(31536000)
+                        );
+                    } else {
+                        headers.httpStrictTransportSecurity(hsts -> hsts.disable());
+                    }
+                })
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
-                        .requestMatchers(HttpMethod.POST, "/api/auth/register", "/api/auth/login").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/auth/csrf").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/api/auth/register", "/api/auth/login", "/api/auth/logout").permitAll()
                         // Handshake authentication is enforced by WsAuthHandshakeInterceptor using one-time tickets.
                         .requestMatchers("/ws", "/ws/**").permitAll()
                         .anyRequest().authenticated()
@@ -89,11 +206,113 @@ public class SecurityConfig {
                         })
                 )
                 .oauth2ResourceServer(oauth2 -> oauth2
-                        .bearerTokenResolver(bearerTokenResolver())
+                        .bearerTokenResolver(headerTokenResolver)
                         .jwt(jwt -> jwt.jwtAuthenticationConverter(jwtAuthConverter))
+                )
+                .addFilterBefore(new HttpsEnforcementFilter(requireHttps), SecurityContextHolderFilter.class)
+                .addFilterAfter(new CsrfCookieExposureFilter(), CsrfFilter.class)
+                .addFilterBefore(
+                        new CookieJwtAuthenticationFilter(authCookieName, headerTokenResolver, decoder, jwtAuthConverter),
+                        BearerTokenAuthenticationFilter.class
                 );
 
         return http.build();
+    }
+
+    private static String resolveCookieValue(HttpServletRequest request, String cookieName) {
+        Cookie[] cookies = request.getCookies();
+        if (cookies == null || cookieName == null) {
+            return null;
+        }
+        for (Cookie cookie : cookies) {
+            if (cookieName.equals(cookie.getName())) {
+                String value = cookie.getValue();
+                return (value != null && !value.isBlank()) ? value.trim() : null;
+            }
+        }
+        return null;
+    }
+
+    private static final class CookieJwtAuthenticationFilter extends OncePerRequestFilter {
+        private final String authCookieName;
+        private final BearerTokenResolver headerTokenResolver;
+        private final JwtDecoder jwtDecoder;
+        private final Converter<Jwt, AbstractAuthenticationToken> jwtAuthConverter;
+
+        private CookieJwtAuthenticationFilter(
+                String authCookieName,
+                BearerTokenResolver headerTokenResolver,
+                JwtDecoder jwtDecoder,
+                Converter<Jwt, AbstractAuthenticationToken> jwtAuthConverter) {
+            this.authCookieName = authCookieName;
+            this.headerTokenResolver = headerTokenResolver;
+            this.jwtDecoder = jwtDecoder;
+            this.jwtAuthConverter = jwtAuthConverter;
+        }
+
+        @Override
+        protected void doFilterInternal(
+                HttpServletRequest request,
+                HttpServletResponse response,
+                FilterChain filterChain) throws ServletException, IOException {
+            Authentication existing = SecurityContextHolder.getContext().getAuthentication();
+            if (existing == null && headerTokenResolver.resolve(request) == null) {
+                String cookieToken = resolveCookieValue(request, authCookieName);
+                if (cookieToken != null) {
+                    try {
+                        Jwt jwt = jwtDecoder.decode(cookieToken);
+                        AbstractAuthenticationToken auth = jwtAuthConverter.convert(jwt);
+                        if (auth != null) {
+                            SecurityContextHolder.getContext().setAuthentication(auth);
+                        }
+                    } catch (JwtException | AuthenticationException | IllegalArgumentException ex) {
+                        SecurityContextHolder.clearContext();
+                    }
+                }
+            }
+            filterChain.doFilter(request, response);
+        }
+    }
+
+    private static final class HttpsEnforcementFilter extends OncePerRequestFilter {
+        private final boolean requireHttps;
+
+        private HttpsEnforcementFilter(boolean requireHttps) {
+            this.requireHttps = requireHttps;
+        }
+
+        @Override
+        protected void doFilterInternal(
+                HttpServletRequest request,
+                HttpServletResponse response,
+                FilterChain filterChain) throws ServletException, IOException {
+            if (requireHttps && !request.isSecure()) {
+                response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+                response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+                response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+                response.getWriter().write("{\"error\":\"HTTPS is required\"}");
+                return;
+            }
+            filterChain.doFilter(request, response);
+        }
+    }
+
+    private static final class CsrfCookieExposureFilter extends OncePerRequestFilter {
+        @Override
+        protected void doFilterInternal(
+                HttpServletRequest request,
+                HttpServletResponse response,
+                FilterChain filterChain) throws ServletException, IOException {
+            CsrfToken csrfToken = (CsrfToken) request.getAttribute(CsrfToken.class.getName());
+            if (csrfToken != null) {
+                String tokenValue = csrfToken.getToken();
+                String path = request.getRequestURI();
+                if (tokenValue != null && path != null && path.startsWith("/api/auth/")) {
+                    response.setHeader("X-XSRF-TOKEN", tokenValue);
+                }
+            }
+            filterChain.doFilter(request, response);
+        }
     }
 }
 

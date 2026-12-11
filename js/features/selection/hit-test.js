@@ -197,11 +197,12 @@ export function doesElementIntersectBox(element, box) {
 // Finds the topmost element under the given scene point (sceneX, sceneY).
 // Searches in reverse order because elements later in the array are rendered on top.
 // Locked elements are intentionally excluded — they cannot be interacted with.
-export function hitTestElements(sceneX, sceneY, elements) {
+export function hitTestElements(sceneX, sceneY, elements, zoom = 1.0) {
+  const threshold = 6 / Math.max(zoom, 0.1);
   for (let i = elements.length - 1; i >= 0; i--) {
     const element = elements[i];
     if (element.isLocked || element.isHidden) continue;  // Skip locked and hidden elements
-    if (isPointInElement(sceneX, sceneY, element)) {
+    if (isPointInElement(sceneX, sceneY, element, threshold)) {
       return element;
     }
   }
@@ -210,11 +211,12 @@ export function hitTestElements(sceneX, sceneY, elements) {
 
 // Same as hitTestElements but INCLUDES locked elements.
 // Used by the context menu to find locked elements the user right-clicks on (to offer Unlock).
-export function hitTestElementsIncludingLocked(sceneX, sceneY, elements) {
+export function hitTestElementsIncludingLocked(sceneX, sceneY, elements, zoom = 1.0) {
+  const threshold = 6 / Math.max(zoom, 0.1);
   for (let i = elements.length - 1; i >= 0; i--) {
     const element = elements[i];
     if (element.isDeleted || element.isHidden) continue;
-    if (isPointInElement(sceneX, sceneY, element)) {
+    if (isPointInElement(sceneX, sceneY, element, threshold)) {
       return element;
     }
   }

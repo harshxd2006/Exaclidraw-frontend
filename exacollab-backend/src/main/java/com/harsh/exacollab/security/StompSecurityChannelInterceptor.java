@@ -70,7 +70,14 @@ public class StompSecurityChannelInterceptor implements ChannelInterceptor {
             throw new AccessDeniedException("Missing authenticated WebSocket session state");
         }
 
-        wsSessionRegistry.registerSession(sessionId, user.userId(), user.username(), clientId);
+        wsSessionRegistry.registerSession(
+                sessionId,
+                user.userId(),
+                user.username(),
+                clientId,
+                user.tokenJti(),
+                user.tokenVersion()
+        );
     }
 
     private void handleSubscribe(StompHeaderAccessor accessor) {

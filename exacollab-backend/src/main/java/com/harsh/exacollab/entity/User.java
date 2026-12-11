@@ -32,6 +32,12 @@ public class User {
     @Column(name = "created_at", nullable = false, columnDefinition = "timestamptz")
     private OffsetDateTime createdAt;
 
+    @Column(nullable = false)
+    private boolean enabled = true;
+
+    @Column(name = "token_version", nullable = false)
+    private long tokenVersion = 0L;
+
     public User() {
     }
 
@@ -78,6 +84,27 @@ public class User {
 
     public OffsetDateTime getCreatedAt() {
         return createdAt;
+    }
+
+    public boolean isEnabled() {
+        return enabled;
+    }
+
+    public void setEnabled(boolean enabled) {
+        this.enabled = enabled;
+    }
+
+    public long getTokenVersion() {
+        return tokenVersion;
+    }
+
+    public void setTokenVersion(long tokenVersion) {
+        this.tokenVersion = Math.max(0L, tokenVersion);
+    }
+
+    public long incrementTokenVersion() {
+        this.tokenVersion = Math.max(0L, this.tokenVersion) + 1L;
+        return this.tokenVersion;
     }
 }
 

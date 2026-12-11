@@ -57,6 +57,17 @@
   transition: opacity 0.18s ease, transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+/* Override `.ui-layer > *` while the properties panel is hidden so canvas clicks fall through */
+.properties-panel-container:not([data-visible="true"]),
+.properties-panel-container:not([data-visible="true"]) > * {
+  pointer-events: none;
+}
+
+.properties-panel-container[data-visible="true"],
+.properties-panel-container[data-visible="true"] > * {
+  pointer-events: auto;
+}
+
 @media (max-width: 1200px) {
   .topbar-container {
     grid-template-columns: auto minmax(0, 1fr);

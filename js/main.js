@@ -132,6 +132,24 @@ let pendingHistoryOperation = null;
 // Tracks an in-flight collaborative element deletion waiting for lock ownership.
 let pendingDeleteOperation = null;
 
+let lastDragMoveLogAt = 0;
+
+// Logs throttled position updates during an active drag gesture so console output stays readable.
+function logDragPositionUpdate(elementId, coords) {
+    const now = Date.now();
+    if (now - lastDragMoveLogAt >= 150) {
+        lastDragMoveLogAt = now;
+        console.log("[DRAG DEBUG] Position updated", {
+            elementId,
+            x: coords?.x,
+            y: coords?.y
+        });
+    }
+}
+
+// Tracks an in-flight pointer gesture (drag, resize, endpoint, bend-point) waiting for lock ownership.
+let pendingPointerGesture = null;
+
 // Floating toast banner timer for collaboration lock conflicts.
 let noticeTimer = null;
 
@@ -180,6 +198,7 @@ function showCollaborationNotice(message) {
 
 // Drawing synchronization queue.
 let syncTimer = null;
+let lastDrawingDeltaSentAt = 0;
 
 const pendingUpserts = new Map();
 
@@ -205,7 +224,7 @@ function flushPendingDrawingChanges() {
 
     // Send changes immediately.
     if (upserts.length > 0 || Object.keys(deletions).length > 0) {
-
+        lastDrawingDeltaSentAt = Date.now();
         sendDrawingDelta(
             currentUserName,
             upserts,
@@ -358,8 +377,8 @@ function seedDemonstrationElements() {
   addElement(freehandSample);
   addElement(multilineSample);
 
-  // Mark rectangle as initially selected.
-  setSelectedElementIds([rect.id]);
+  // Keep initial selection empty so the Properties Panel does not cover seeded demo shapes on boot.
+  setSelectedElementIds([]);
 
   // Clear history so the initial seeded demonstration is not treated as undoable actions
   clearHistory();
@@ -373,7 +392,12 @@ function releaseLockWithTracking(elementId) {
         const sent = releaseElementLock(elementId);
         if (!sent) {
             releasingLocks.delete(elementId);
+            return;
         }
+        // Failsafe: never leave releasingLocks wedged if an UNLOCKED ack is missed during disconnect.
+        setTimeout(() => {
+            releasingLocks.delete(elementId);
+        }, 2500);
     }
 }
 
@@ -428,11 +452,15 @@ function ensureCollaborativeLocks(elementIds) {
 
         allLocksOwned = false;
 
-        // Don't repeat requests that are already pending or denied.
-        if (
-            pendingLockRequests.has(elementId) ||
-            deniedLockRequests.has(elementId)
-        ) {
+        // If a lock request is already in flight, re-claim it for this gesture instead of auto-releasing.
+        if (pendingLockRequests.has(elementId)) {
+            releaseAfterGrant.delete(elementId);
+            pendingLockGestureIds.add(elementId);
+            continue;
+        }
+
+        // Don't repeat requests that were already denied.
+        if (deniedLockRequests.has(elementId)) {
             continue;
         }
 
@@ -451,6 +479,7 @@ function ensureCollaborativeLocks(elementIds) {
         if (!sent) {
             pendingLockRequests.delete(elementId);
             pendingLockGestureIds.delete(elementId);
+            console.error("[Lock] Failed to send collaborative lock request:", elementId);
         }
     }
 
@@ -478,7 +507,10 @@ function finishCollaborativeLockGesture() {
     const pendingToRelease = [...pendingLockGestureIds];
     pendingLockGestureIds.clear();
 
-    const releaseDelayMs = sentDelta ? 250 : 0;
+    // Ensure /unlock never races an in-flight /drawing-delta flushed either just now or via syncTimer.
+    const elapsedSinceDelta = Date.now() - lastDrawingDeltaSentAt;
+    const minReleaseDelay = sentDelta ? 250 : (elapsedSinceDelta < 250 ? 250 - elapsedSinceDelta : 0);
+    const releaseDelayMs = Math.max(0, minReleaseDelay);
 
     const releaseNowOrLater = (elementId, isPending) => {
         const existingDeferred = deferredReleaseTimers.get(elementId);
@@ -493,6 +525,8 @@ function finishCollaborativeLockGesture() {
             if (
                 activeGestureLockIds.has(elementId) ||
                 pendingLockGestureIds.has(elementId) ||
+                pendingTextEditElementId === elementId ||
+                (pendingPointerGesture && pendingPointerGesture.elementIds.includes(elementId)) ||
                 (pendingHistoryOperation && pendingHistoryOperation.affectedIds.includes(elementId)) ||
                 (pendingDeleteOperation && pendingDeleteOperation.selectedIds.includes(elementId))
             ) {
@@ -582,6 +616,35 @@ function abortPendingHistoryOperation(noticeMessage = null) {
     releaseAbortedPendingLocks(op.affectedIds, noticeMessage);
 }
 
+function resetCollaborationLockState() {
+    if (pendingPointerGesture?.timeoutId) {
+        clearTimeout(pendingPointerGesture.timeoutId);
+    }
+    pendingPointerGesture = null;
+    if (pendingHistoryOperation?.timeoutId) {
+        clearTimeout(pendingHistoryOperation.timeoutId);
+    }
+    pendingHistoryOperation = null;
+    if (pendingDeleteOperation?.timeoutId) {
+        clearTimeout(pendingDeleteOperation.timeoutId);
+    }
+    pendingDeleteOperation = null;
+    pendingTextEditElementId = null;
+
+    lockReservationTimers.forEach(timerId => clearTimeout(timerId));
+    lockReservationTimers.clear();
+    deferredReleaseTimers.forEach(timerId => clearTimeout(timerId));
+    deferredReleaseTimers.clear();
+
+    collaborativeLocks.clear();
+    pendingLockRequests.clear();
+    deniedLockRequests.clear();
+    releaseAfterGrant.clear();
+    pendingLockGestureIds.clear();
+    activeGestureLockIds.clear();
+    releasingLocks.clear();
+}
+
 // Aborts an in-flight Delete lock request without deleting elements or creating history entries.
 function abortPendingDeleteOperation(noticeMessage = null) {
     if (!pendingDeleteOperation) {
@@ -596,6 +659,117 @@ function abortPendingDeleteOperation(noticeMessage = null) {
     }
 
     releaseAbortedPendingLocks(op.selectedIds, noticeMessage);
+}
+
+// Aborts an in-flight pointer gesture waiting on collaborative locks without mutating state.
+function abortPendingPointerGesture(noticeMessage = null) {
+    if (!pendingPointerGesture) {
+        return;
+    }
+
+    const op = pendingPointerGesture;
+    pendingPointerGesture = null;
+
+    if (op.timeoutId) {
+        clearTimeout(op.timeoutId);
+    }
+
+    if (typeof op.onAbort === 'function') {
+        op.onAbort();
+    }
+
+    releaseAbortedPendingLocks(op.elementIds, noticeMessage);
+}
+
+// Claims lock timers for elementIds when all locks are owned by this browser and activates the gesture.
+function activateLockOwnedIds(elementIds) {
+    for (const elementId of elementIds) {
+        const resTimer = lockReservationTimers.get(elementId);
+        if (resTimer) {
+            clearTimeout(resTimer);
+            lockReservationTimers.delete(elementId);
+        }
+        const defTimer = deferredReleaseTimers.get(elementId);
+        if (defTimer) {
+            clearTimeout(defTimer);
+            deferredReleaseTimers.delete(elementId);
+        }
+        pendingLockGestureIds.delete(elementId);
+        activeGestureLockIds.add(elementId);
+    }
+}
+
+// Starts a lock-protected pointer gesture immediately or queues it until backend grants the lock.
+function tryBeginLockProtectedGesture(config) {
+    const {
+        elementIds,
+        actionLabel = 'edit',
+        startPos,
+        onActivate,
+        onApplyMove,
+        onComplete,
+        onAbort
+    } = config;
+
+    if (pendingPointerGesture) {
+        abortPendingPointerGesture();
+    }
+
+    // Clear stale denied entries if no remote lock currently exists so transient denials never wedge dragging.
+    for (const id of elementIds) {
+        if (deniedLockRequests.has(id) && !collaborativeLocks.get(id)) {
+            deniedLockRequests.delete(id);
+        }
+    }
+
+    if (ensureCollaborativeLocks(elementIds)) {
+        console.log("[DRAG DEBUG] Lock ready (immediate)", {
+            elementIds,
+            actionLabel
+        });
+        onActivate();
+        return true;
+    }
+
+    const conflictMessage = findLockConflictMessage(elementIds, actionLabel);
+    if (conflictMessage) {
+        console.warn("[DRAG DEBUG] Gesture blocked by lock conflict", {
+            elementIds,
+            actionLabel,
+            conflictMessage
+        });
+        showCollaborationNotice(conflictMessage);
+        if (typeof onAbort === 'function') {
+            onAbort();
+        }
+        return false;
+    }
+
+    console.log("[DRAG DEBUG] Lock requested (waiting for backend)", {
+        elementIds,
+        actionLabel
+    });
+
+    pendingPointerGesture = {
+        elementIds: [...new Set(elementIds.filter(Boolean))],
+        actionLabel,
+        startScenePos: { ...startPos },
+        latestScenePos: { ...startPos },
+        lastEventMeta: { ctrlKey: false, shiftKey: false },
+        completed: false,
+        onActivate,
+        onApplyMove,
+        onComplete,
+        onAbort,
+        timeoutId: setTimeout(() => {
+            if (pendingPointerGesture) {
+                console.error('[Lock] Timed out waiting for collaborative lock:', elementIds);
+                abortPendingPointerGesture(`Cannot ${actionLabel}: timed out waiting for collaborative lock.`);
+            }
+        }, 3000)
+    };
+
+    return false;
 }
 
 // Checks whether any element in elementIds is already locked by another collaborator or denied.
@@ -719,11 +893,15 @@ function handlePointerDown(event) {
 
   // If the user is currently typing in the text editor, let the editor handle blur/clicks.
   if (isEditingText()) {
+    console.log("[DRAG DEBUG] Pointer down ignored (inline text editor active)");
     return;
   }
 
-  // Cancel any lingering pending text edit, history, or delete lock request if pointerdown begins elsewhere.
+  // Cancel any lingering pending text edit, pointer gesture, history, or delete lock request if pointerdown begins elsewhere.
   pendingTextEditElementId = null;
+  if (pendingPointerGesture) {
+    abortPendingPointerGesture();
+  }
   if (pendingHistoryOperation) {
     abortPendingHistoryOperation();
   }
@@ -774,6 +952,13 @@ function handlePointerDown(event) {
 
   const containerRect = container.getBoundingClientRect();
   const scenePos = screenToScene(event.clientX, event.clientY, state.viewport, containerRect);
+  console.log("[DRAG DEBUG] Pointer down", {
+    pointerId: event.pointerId,
+    button: event.button,
+    activeTool: activeToolType,
+    coordinates: { x: Math.round(scenePos.x * 100) / 100, y: Math.round(scenePos.y * 100) / 100 },
+    zoom: state.viewport.zoom
+  });
 
   // 1. Text Tool: spawn inline textarea editor at clicked location
   if (activeToolType === 'text') {
@@ -784,106 +969,71 @@ function handlePointerDown(event) {
   // 2. Selection Tool: click handle to resize, click element to select/drag, or click empty canvas for marquee box
   if (activeToolType === 'selection') {
     const selectedIds = Object.keys(state.selectedElementIds);
+    const hitElement = hitTestElements(scenePos.x, scenePos.y, state.elements, state.viewport.zoom);
 
-    // 2a. Check if clicking on an active transform handle of a single selected element
-    if (selectedIds.length === 1) {
+    // 2a. Check if clicking on an active transform handle of a single selected element.
+    // Skip handle capture during Shift+Click (multi-select) or when a higher z-order shape covers the pointer.
+    if (selectedIds.length === 1 && !event.shiftKey) {
       const selectedEl = state.elements.find(el => el.id === selectedIds[0]);
-      if (selectedEl) {
+      const hasHigherZOrderHit = Boolean(
+        selectedEl &&
+        hitElement &&
+        hitElement.id !== selectedEl.id &&
+        state.elements.indexOf(hitElement) > state.elements.indexOf(selectedEl)
+      );
+      if (selectedEl && !hasHigherZOrderHit) {
         // 2a-i. For lines/arrows: check endpoint handles first
         if (selectedEl.type === 'line' || selectedEl.type === 'arrow') {
           // Priority 1: existing intermediate (bend) point handles
           const intHit = hitTestLineIntermediateHandles(scenePos.x, scenePos.y, selectedEl, state.viewport.zoom);
           if (intHit) {
-            if (!ensureCollaborativeLocks([selectedEl.id])) {
-        return;
-    }
-            isDraggingBendPoint = true;
-            bendPointElementId = selectedEl.id;
-            bendPointIndex = intHit.pointIndex;
-            bendPointInitialPoints = selectedEl.points.map(p => [...p]);
-            bendPointInitialOrigin = { x: selectedEl.x, y: selectedEl.y };
-            startScenePos = scenePos;
-            beforeGestureSnapshot = createSnapshot(state);
+            console.log("[DRAG DEBUG] Line bend-point handle hit", { elementId: selectedEl.id, pointIndex: intHit.pointIndex });
+            beginLockAwareBendPointDrag(selectedEl, intHit.pointIndex, scenePos, state);
             return;
           }
 
           // Priority 2: endpoint handles (start / end)
           const epHit = hitTestLineEndpointHandles(scenePos.x, scenePos.y, selectedEl, state.viewport.zoom);
           if (epHit) {
-
-          if (!ensureCollaborativeLocks([selectedEl.id])) {
-              return;
-          }
-
-          isDraggingEndpoint = true;
-            endpointDragElementId = selectedEl.id;
-            endpointDragHandle = epHit;
-            endpointDragInitialPoints = selectedEl.points.map(p => [...p]);
-            endpointDragInitialOrigin = { x: selectedEl.x, y: selectedEl.y };
-            startScenePos = scenePos;
-            beforeGestureSnapshot = createSnapshot(state);
+            console.log("[DRAG DEBUG] Line endpoint handle hit", { elementId: selectedEl.id, endpoint: epHit });
+            beginLockAwareEndpointDrag(selectedEl, epHit, scenePos, state);
             return;
           }
 
           // Priority 3: segment midpoint handles — insert a new bend point then drag it
-          const midHit = hitTestLineMidpointHandles(scenePos.x, scenePos.y, selectedEl, state.viewport.zoom);
-          if (midHit) {
-              if (!ensureCollaborativeLocks([selectedEl.id])) {
-        return;
-    }
-            const insertIdx = midHit.segmentIndex + 1;
-            const newPx = Math.round(scenePos.x - selectedEl.x);
-            const newPy = Math.round(scenePos.y - selectedEl.y);
-            const newPoints = [
-              ...selectedEl.points.slice(0, insertIdx).map(p => [...p]),
-              [newPx, newPy],
-              ...selectedEl.points.slice(insertIdx).map(p => [...p])
-            ];
-            updateElement(selectedEl.id, { points: newPoints });
-            // Now drag that newly inserted point
-            const updatedEl = getState().elements.find(e => e.id === selectedEl.id);
-            isDraggingBendPoint = true;
-            bendPointElementId = selectedEl.id;
-            bendPointIndex = insertIdx;
-            bendPointInitialPoints = newPoints.map(p => [...p]);
-            bendPointInitialOrigin = { x: updatedEl ? updatedEl.x : selectedEl.x, y: updatedEl ? updatedEl.y : selectedEl.y };
-            startScenePos = scenePos;
-            beforeGestureSnapshot = createSnapshot(state);
-            return;
+          // Preserve direct body dragging when a midpoint label is present.
+          const hasLabel = Boolean(selectedEl.label && selectedEl.label.trim().length > 0);
+          if (!hasLabel) {
+            const midHit = hitTestLineMidpointHandles(scenePos.x, scenePos.y, selectedEl, state.viewport.zoom);
+            if (midHit) {
+              console.log("[DRAG DEBUG] Line midpoint handle hit", { elementId: selectedEl.id, segmentIndex: midHit.segmentIndex });
+              beginLockAwareInsertBendPointDrag(selectedEl, midHit.segmentIndex, scenePos, state);
+              return;
+            }
           }
         }
 
-        // 2a-ii. Regular bounding-box handles
-        const handleHit = hitTestTransformHandles(scenePos.x, scenePos.y, selectedEl, state.viewport.zoom);
-        if (handleHit) {
-
-          if (!ensureCollaborativeLocks([selectedEl.id])) {
-        return;
-    }
-
-          isResizing = true;
-          activeResizeHandle = handleHit.handle;
-          resizingElementId = selectedEl.id;
-          beforeGestureSnapshot = createSnapshot(state);
-
-          // Normalize bounds so width and height are strictly positive before starting resize
-          const norm = normalizeElementBounds(selectedEl);
-          initialResizeBounds = {
-            x: norm.x,
-            y: norm.y,
-            width: norm.width,
-            height: norm.height,
-            fontSize: selectedEl.fontSize,
-            points: selectedEl.points ? selectedEl.points.map(p => [...p]) : null
-          };
-          startScenePos = scenePos;
-          return;
+        // 2a-ii. Regular bounding-box handles (lines/arrows use dedicated endpoint & bend handles above)
+        if (selectedEl.type !== 'line' && selectedEl.type !== 'arrow') {
+          const handleHit = hitTestTransformHandles(scenePos.x, scenePos.y, selectedEl, state.viewport.zoom);
+          if (handleHit) {
+            console.log("[DRAG DEBUG] Resize handle hit on selected element", {
+              elementId: selectedEl.id,
+              handle: handleHit.handle
+            });
+            beginLockAwareResize(selectedEl, handleHit.handle, scenePos, false);
+            return;
+          }
         }
       }
     }
 
     // 2b. Check if clicking on any element to select or move
-    const hitElement = hitTestElements(scenePos.x, scenePos.y, state.elements);
+    console.log("[DRAG DEBUG] Hit test result", {
+      elementId: hitElement ? hitElement.id : null,
+      elementType: hitElement ? hitElement.type : null,
+      isLocked: hitElement ? Boolean(hitElement.isLocked) : null
+    });
 
     if (hitElement) {
       if (event.shiftKey) {
@@ -896,83 +1046,30 @@ function handlePointerDown(event) {
         }
       }
 
-      // Check if this click also hits one of this element's 8 transform handles!
-      const handleHitOnElement = hitTestTransformHandles(scenePos.x, scenePos.y, hitElement, state.viewport.zoom);
-      if (handleHitOnElement && !event.shiftKey) {
-        if (!ensureCollaborativeLocks([hitElement.id])) {
-          return;
-        }
-        isResizing = true;
-        activeResizeHandle = handleHitOnElement.handle;
-        resizingElementId = hitElement.id;
-        beforeGestureSnapshot = createSnapshot(state);
-
-        const norm = normalizeElementBounds(hitElement);
-        initialResizeBounds = {
-          x: norm.x,
-          y: norm.y,
-          width: norm.width,
-          height: norm.height,
-          fontSize: hitElement.fontSize,
-          points: hitElement.points ? hitElement.points.map(p => [...p]) : null
-        };
-        startScenePos = scenePos;
-        return;
-      }
-
       // Initialize dragging for all currently selected elements
       const updatedState = getState();
-      dragInitialPositions = {};
+      const initialPositions = {};
       for (const el of updatedState.elements) {
         if (updatedState.selectedElementIds[el.id]) {
-          dragInitialPositions[el.id] = { x: el.x, y: el.y };
+          initialPositions[el.id] = { x: el.x, y: el.y };
         }
       }
 
       // Only begin dragging if at least one element is selected.
-const elementsToDrag = Object.keys(dragInitialPositions);
-
-if (elementsToDrag.length > 0) {
-
-    // Acquire locks for every selected element before moving.
-    if (!ensureCollaborativeLocks(elementsToDrag)) {
-        dragInitialPositions = {};
-        return;
-    }
-
-    isDraggingElements = true;
-    hasSentEditingStart = false;
-    startScenePos = scenePos;
-    beforeGestureSnapshot = createSnapshot(updatedState);
-}
+      const elementsToDrag = Object.keys(initialPositions);
+      if (elementsToDrag.length > 0) {
+        beginLockAwareElementDrag(elementsToDrag, initialPositions, scenePos, updatedState);
+      }
+      return;
     }
 
     // 2c. Check if clicking on a transform handle of ANY unselected element (e.g. corner handle just outside shape)
     for (let i = state.elements.length - 1; i >= 0; i--) {
       const el = state.elements[i];
+      if (el.isLocked || el.isHidden || el.isDeleted || el.type === 'line' || el.type === 'arrow') continue;
       const handleHit = hitTestTransformHandles(scenePos.x, scenePos.y, el, state.viewport.zoom);
       if (handleHit) {
-
-        // Request the collaborative lock before resizing.
-    if (!ensureCollaborativeLocks([el.id])) {
-        return;
-    }
-        setSelectedElementIds([el.id]);
-        isResizing = true;
-        activeResizeHandle = handleHit.handle;
-        resizingElementId = el.id;
-        beforeGestureSnapshot = createSnapshot(getState());
-
-        const norm = normalizeElementBounds(el);
-        initialResizeBounds = {
-          x: norm.x,
-          y: norm.y,
-          width: norm.width,
-          height: norm.height,
-          fontSize: el.fontSize,
-          points: el.points ? el.points.map(p => [...p]) : null
-        };
-        startScenePos = scenePos;
+        beginLockAwareResize(el, handleHit.handle, scenePos, true);
         return;
       }
     }
@@ -1035,6 +1132,425 @@ if (elementsToDrag.length > 0) {
   setDraftElement(currentDraft);
 }
 
+// Helper: starts or queues bend-point dragging once the collaborative lock is owned.
+function beginLockAwareBendPointDrag(el, pointIndex, scenePos, snapshotState) {
+  const initialPoints = el.points.map(p => [...p]);
+  const initialOrigin = { x: el.x, y: el.y };
+  const snapBefore = createSnapshot(snapshotState);
+
+  const activate = () => {
+    isDraggingBendPoint = true;
+    bendPointElementId = el.id;
+    bendPointIndex = pointIndex;
+    bendPointInitialPoints = initialPoints.map(p => [...p]);
+    bendPointInitialOrigin = { ...initialOrigin };
+    startScenePos = { ...scenePos };
+    beforeGestureSnapshot = snapBefore;
+  };
+
+  tryBeginLockProtectedGesture({
+    elementIds: [el.id],
+    actionLabel: 'edit',
+    startPos: scenePos,
+    onActivate: activate,
+    onApplyMove: (pos, meta) => applyBendPointDragAtScenePos(pos, meta),
+    onComplete: (op) => {
+      activate();
+      applyBendPointDragAtScenePos(op.latestScenePos, op.lastEventMeta);
+      finalizeBendPointDragGesture(canvasElements.container);
+    }
+  });
+}
+
+// Helper: starts or queues endpoint dragging once the collaborative lock is owned.
+function beginLockAwareEndpointDrag(el, handle, scenePos, snapshotState) {
+  const initialPoints = el.points.map(p => [...p]);
+  const initialOrigin = { x: el.x, y: el.y };
+  const snapBefore = createSnapshot(snapshotState);
+
+  const activate = () => {
+    isDraggingEndpoint = true;
+    endpointDragElementId = el.id;
+    endpointDragHandle = handle;
+    endpointDragInitialPoints = initialPoints.map(p => [...p]);
+    endpointDragInitialOrigin = { ...initialOrigin };
+    startScenePos = { ...scenePos };
+    beforeGestureSnapshot = snapBefore;
+  };
+
+  tryBeginLockProtectedGesture({
+    elementIds: [el.id],
+    actionLabel: 'edit',
+    startPos: scenePos,
+    onActivate: activate,
+    onApplyMove: (pos, meta) => applyEndpointDragAtScenePos(pos, meta, getState()),
+    onComplete: (op) => {
+      activate();
+      applyEndpointDragAtScenePos(op.latestScenePos, op.lastEventMeta, getState());
+      finalizeEndpointDragGesture(canvasElements.container);
+    }
+  });
+}
+
+// Helper: inserts a midpoint bend point and starts/queues bend-point dragging under lock.
+function beginLockAwareInsertBendPointDrag(el, segmentIndex, scenePos, snapshotState) {
+  const snapBefore = createSnapshot(snapshotState);
+  let inserted = false;
+
+  const insertAndActivate = () => {
+    if (!inserted) {
+      inserted = true;
+      const insertIdx = segmentIndex + 1;
+      const newPx = Math.round(scenePos.x - el.x);
+      const newPy = Math.round(scenePos.y - el.y);
+      const newPoints = [
+        ...el.points.slice(0, insertIdx).map(p => [...p]),
+        [newPx, newPy],
+        ...el.points.slice(insertIdx).map(p => [...p])
+      ];
+      updateElement(el.id, { points: newPoints });
+      const updatedEl = getState().elements.find(e => e.id === el.id);
+      isDraggingBendPoint = true;
+      bendPointElementId = el.id;
+      bendPointIndex = insertIdx;
+      bendPointInitialPoints = newPoints.map(p => [...p]);
+      bendPointInitialOrigin = { x: updatedEl ? updatedEl.x : el.x, y: updatedEl ? updatedEl.y : el.y };
+      startScenePos = { ...scenePos };
+      beforeGestureSnapshot = snapBefore;
+    }
+  };
+
+  tryBeginLockProtectedGesture({
+    elementIds: [el.id],
+    actionLabel: 'edit',
+    startPos: scenePos,
+    onActivate: insertAndActivate,
+    onApplyMove: (pos, meta) => applyBendPointDragAtScenePos(pos, meta),
+    onComplete: (op) => {
+      insertAndActivate();
+      applyBendPointDragAtScenePos(op.latestScenePos, op.lastEventMeta);
+      finalizeBendPointDragGesture(canvasElements.container);
+    }
+  });
+}
+
+// Helper: starts or queues shape resizing once the collaborative lock is owned.
+function beginLockAwareResize(el, handleName, scenePos, selectFirst) {
+  const norm = normalizeElementBounds(el);
+  const initialBounds = {
+    x: norm.x,
+    y: norm.y,
+    width: norm.width,
+    height: norm.height,
+    fontSize: el.fontSize,
+    points: el.points ? el.points.map(p => [...p]) : null
+  };
+  const snapBefore = createSnapshot(getState());
+
+  const activate = () => {
+    if (selectFirst) {
+      setSelectedElementIds([el.id]);
+    }
+    isResizing = true;
+    hasSentEditingStart = false;
+    activeResizeHandle = handleName;
+    resizingElementId = el.id;
+    initialResizeBounds = initialBounds;
+    startScenePos = { ...scenePos };
+    beforeGestureSnapshot = snapBefore;
+  };
+
+  tryBeginLockProtectedGesture({
+    elementIds: [el.id],
+    actionLabel: 'resize',
+    startPos: scenePos,
+    onActivate: activate,
+    onApplyMove: (pos, meta) => applyResizeAtScenePos(pos, meta, getState()),
+    onComplete: (op) => {
+      activate();
+      applyResizeAtScenePos(op.latestScenePos, op.lastEventMeta, getState());
+      finalizeResizeGesture(canvasElements.container, getState());
+    }
+  });
+}
+
+// Helper: starts or queues element dragging once all required collaborative locks are owned.
+function beginLockAwareElementDrag(elementsToDrag, initialPositions, scenePos, snapshotState) {
+  const snapBefore = createSnapshot(snapshotState);
+
+  const activate = () => {
+    lastDragMoveLogAt = 0;
+    dragInitialPositions = { ...initialPositions };
+    isDraggingElements = true;
+    hasSentEditingStart = false;
+    startScenePos = { ...scenePos };
+    beforeGestureSnapshot = snapBefore;
+    console.log("[DRAG DEBUG] Gesture started", {
+      elementIds: elementsToDrag
+    });
+  };
+
+  tryBeginLockProtectedGesture({
+    elementIds: elementsToDrag,
+    actionLabel: 'move',
+    startPos: scenePos,
+    onActivate: activate,
+    onApplyMove: (pos, meta) => applyElementDragAtScenePos(pos, meta),
+    onComplete: (op) => {
+      activate();
+      applyElementDragAtScenePos(op.latestScenePos, op.lastEventMeta);
+      finalizeElementDragGesture();
+    },
+    onAbort: () => {
+      dragInitialPositions = {};
+      isDraggingElements = false;
+    }
+  });
+}
+
+function applyBendPointDragAtScenePos(currentScenePos, eventMeta) {
+  gestureHasMoved = true;
+  const snapStep = getActiveSnapStep(eventMeta);
+  const snapped = snapPointToGrid(currentScenePos.x, currentScenePos.y, snapStep);
+  const newPx = Math.round(snapped.x - bendPointInitialOrigin.x);
+  const newPy = Math.round(snapped.y - bendPointInitialOrigin.y);
+  const newPoints = bendPointInitialPoints.map((p, i) =>
+    i === bendPointIndex ? [newPx, newPy] : [...p]
+  );
+  const lastPt = newPoints[newPoints.length - 1];
+  updateElement(bendPointElementId, { points: newPoints, width: lastPt[0], height: lastPt[1] });
+}
+
+function applyEndpointDragAtScenePos(currentScenePos, eventMeta, state) {
+  gestureHasMoved = true;
+  const snapStep = getActiveSnapStep(eventMeta);
+  const snapped = snapPointToGrid(currentScenePos.x, currentScenePos.y, snapStep);
+  const targetEl = state.elements.find(el => el.id === endpointDragElementId);
+  if (!targetEl) return;
+
+  const newPoints = endpointDragInitialPoints.map(p => [...p]);
+  const origin = endpointDragInitialOrigin;
+
+  if (endpointDragHandle === 'start') {
+    const oldStartX = origin.x + newPoints[0][0];
+    const oldStartY = origin.y + newPoints[0][1];
+    const dx = snapped.x - oldStartX;
+    const dy = snapped.y - oldStartY;
+    const newOriginX = origin.x + dx;
+    const newOriginY = origin.y + dy;
+    const adjustedPoints = newPoints.map(([px, py], i) =>
+      i === 0 ? [0, 0] : [Math.round(px - dx), Math.round(py - dy)]
+    );
+    const endPt = adjustedPoints[adjustedPoints.length - 1];
+    updateElement(endpointDragElementId, {
+      x: Math.round(newOriginX),
+      y: Math.round(newOriginY),
+      width: endPt[0],
+      height: endPt[1],
+      points: adjustedPoints
+    });
+  } else {
+    const lastIdx = newPoints.length - 1;
+    const newEndX = Math.round(snapped.x - origin.x);
+    const newEndY = Math.round(snapped.y - origin.y);
+    newPoints[lastIdx] = [newEndX, newEndY];
+    updateElement(endpointDragElementId, {
+      width: newEndX,
+      height: newEndY,
+      points: newPoints
+    });
+  }
+}
+
+function applyResizeAtScenePos(currentScenePos, eventMeta, state) {
+  const dx = currentScenePos.x - startScenePos.x;
+  const dy = currentScenePos.y - startScenePos.y;
+
+  if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+    gestureHasMoved = true;
+    if (!hasSentEditingStart) {
+      sendSelectionUpdate(
+        currentUserName,
+        cursorId,
+        Object.keys(getState().selectedElementIds),
+        [resizingElementId]
+      );
+      hasSentEditingStart = true;
+    }
+  }
+
+  const snapStep = getActiveSnapStep(eventMeta);
+  let effectiveDx = dx;
+  let effectiveDy = dy;
+  if (snapStep > 1) {
+    effectiveDx = snapToGrid(dx, snapStep);
+    effectiveDy = snapToGrid(dy, snapStep);
+  }
+
+  const targetEl = state.elements.find(el => el.id === resizingElementId);
+  if (targetEl) {
+    const resizedUpdates = resizeElement(
+      targetEl,
+      activeResizeHandle,
+      effectiveDx,
+      effectiveDy,
+      initialResizeBounds,
+      { keepAspectRatio: Boolean(eventMeta?.shiftKey) }
+    );
+    updateElement(resizingElementId, resizedUpdates);
+  }
+}
+
+function applyElementDragAtScenePos(currentScenePos, eventMeta) {
+  let dx = currentScenePos.x - startScenePos.x;
+  let dy = currentScenePos.y - startScenePos.y;
+
+  if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+    gestureHasMoved = true;
+    if (!hasSentEditingStart) {
+      sendSelectionUpdate(
+        currentUserName,
+        cursorId,
+        Object.keys(getState().selectedElementIds),
+        Object.keys(dragInitialPositions)
+      );
+      hasSentEditingStart = true;
+    }
+  }
+
+  const snapStep = getActiveSnapStep(eventMeta);
+  if (snapStep <= 1) {
+    const currentState = getState();
+    const draggingElements = currentState.elements.filter(
+      el => currentState.selectedElementIds[el.id] && !el.isDeleted
+    );
+    const { snapDx, snapDy, guides } = computeSnaps(
+      draggingElements,
+      currentState.elements,
+      currentState.selectedElementIds,
+      currentState.viewport.zoom
+    );
+    setSnapGuides(guides);
+    dx += snapDx;
+    dy += snapDy;
+  } else {
+    dx = snapToGrid(dx, snapStep);
+    dy = snapToGrid(dy, snapStep);
+    clearSnapGuides();
+  }
+
+  if (eventMeta?.shiftKey) {
+    if (Math.abs(dx) > Math.abs(dy)) {
+      dy = 0;
+    } else {
+      dx = 0;
+    }
+  }
+
+  const updates = {};
+  let primaryDraggedId = null;
+  for (const id in dragInitialPositions) {
+    const initial = dragInitialPositions[id];
+    if (!primaryDraggedId) {
+      primaryDraggedId = id;
+    }
+    updates[id] = {
+      x: Math.round(initial.x + dx),
+      y: Math.round(initial.y + dy)
+    };
+  }
+  if (primaryDraggedId) {
+    logDragPositionUpdate(primaryDraggedId, updates[primaryDraggedId]);
+  }
+  updateElements(updates);
+}
+
+function finalizeBendPointDragGesture(container) {
+  if (gestureHasMoved && beforeGestureSnapshot) {
+    pushUndoSnapshot(beforeGestureSnapshot, getState());
+  }
+  finishCollaborativeLockGesture();
+  isDraggingBendPoint = false;
+  bendPointElementId = null;
+  bendPointIndex = null;
+  bendPointInitialPoints = null;
+  bendPointInitialOrigin = null;
+  beforeGestureSnapshot = null;
+  gestureHasMoved = false;
+  if (container) container.style.cursor = 'default';
+}
+
+function finalizeEndpointDragGesture(container) {
+  if (gestureHasMoved && beforeGestureSnapshot) {
+    pushUndoSnapshot(beforeGestureSnapshot, getState());
+  }
+  finishCollaborativeLockGesture();
+  isDraggingEndpoint = false;
+  endpointDragElementId = null;
+  endpointDragHandle = null;
+  endpointDragInitialPoints = null;
+  endpointDragInitialOrigin = null;
+  beforeGestureSnapshot = null;
+  gestureHasMoved = false;
+  if (container) container.style.cursor = 'default';
+}
+
+function finalizeResizeGesture(container, state) {
+  if (resizingElementId) {
+    const el = state.elements.find(item => item.id === resizingElementId);
+    if (el) {
+      const normalized = normalizeElementBounds(el);
+      updateElement(resizingElementId, normalized);
+    }
+  }
+  if (gestureHasMoved && beforeGestureSnapshot) {
+    pushUndoSnapshot(beforeGestureSnapshot, getState());
+  }
+  if (hasSentEditingStart) {
+    sendSelectionUpdate(currentUserName, cursorId, Object.keys(getState().selectedElementIds), []);
+  }
+  hasSentEditingStart = false;
+  beforeGestureSnapshot = null;
+  gestureHasMoved = false;
+  finishCollaborativeLockGesture();
+  isResizing = false;
+  activeResizeHandle = null;
+  resizingElementId = null;
+  initialResizeBounds = null;
+  if (container) {
+    container.style.cursor = 'default';
+  }
+}
+
+function finalizeElementDragGesture() {
+  const draggedIds = Object.keys(dragInitialPositions);
+  clearSnapGuides();
+  finishCollaborativeLockGesture();
+
+  if (hasSentEditingStart) {
+    sendSelectionUpdate(
+      currentUserName,
+      cursorId,
+      Object.keys(getState().selectedElementIds),
+      []
+    );
+  }
+
+  console.log("[DRAG DEBUG] Gesture completed", {
+    elementIds: draggedIds,
+    moved: gestureHasMoved
+  });
+
+  hasSentEditingStart = false;
+  if (gestureHasMoved && beforeGestureSnapshot) {
+    pushUndoSnapshot(beforeGestureSnapshot, getState());
+  }
+  beforeGestureSnapshot = null;
+  gestureHasMoved = false;
+  isDraggingElements = false;
+  dragInitialPositions = {};
+}
+
 // Handles pointermove: resizes shapes via handles, drags elements, resizes marquee, or draws shapes.
 function handlePointerMove(event) {
   const state = getState();
@@ -1054,175 +1570,37 @@ function handlePointerMove(event) {
   const containerRect = container.getBoundingClientRect();
   const currentScenePos = screenToScene(event.clientX, event.clientY, state.viewport, containerRect);
 
+  // Track pointer movement while waiting for async collaborative lock approval.
+  if (pendingPointerGesture && !pendingPointerGesture.completed) {
+    pendingPointerGesture.latestScenePos = { ...currentScenePos };
+    pendingPointerGesture.lastEventMeta = {
+      ctrlKey: Boolean(event.ctrlKey),
+      shiftKey: Boolean(event.shiftKey)
+    };
+    return;
+  }
+
   // 0b. Live Bend-Point Dragging (moving an intermediate polyline point)
   if (isDraggingBendPoint && bendPointElementId !== null && bendPointIndex !== null && bendPointInitialPoints) {
-    gestureHasMoved = true;
-    const snapStep = getActiveSnapStep(event);
-    const snapped = snapPointToGrid(currentScenePos.x, currentScenePos.y, snapStep);
-    const newPx = Math.round(snapped.x - bendPointInitialOrigin.x);
-    const newPy = Math.round(snapped.y - bendPointInitialOrigin.y);
-    const newPoints = bendPointInitialPoints.map((p, i) =>
-      i === bendPointIndex ? [newPx, newPy] : [...p]
-    );
-    // Keep width/height in sync with the last point (end of arrow)
-    const lastPt = newPoints[newPoints.length - 1];
-    updateElement(bendPointElementId, { points: newPoints, width: lastPt[0], height: lastPt[1] });
+    applyBendPointDragAtScenePos(currentScenePos, event);
     return;
   }
 
   // 1. Live Endpoint Dragging (line / arrow head or tail)
   if (isDraggingEndpoint && endpointDragElementId && endpointDragInitialPoints) {
-    gestureHasMoved = true;
-
-    const snapStep = getActiveSnapStep(event);
-    const snapped = snapPointToGrid(currentScenePos.x, currentScenePos.y, snapStep);
-    const targetEl = state.elements.find(el => el.id === endpointDragElementId);
-    if (targetEl) {
-      const newPoints = endpointDragInitialPoints.map(p => [...p]);
-      const origin = endpointDragInitialOrigin;
-
-      if (endpointDragHandle === 'start') {
-        // Move the start point; adjust element origin so end stays fixed
-        const oldStartX = origin.x + newPoints[0][0];
-        const oldStartY = origin.y + newPoints[0][1];
-        const dx = snapped.x - oldStartX;
-        const dy = snapped.y - oldStartY;
-        // Shift origin to new start position
-        const newOriginX = origin.x + dx;
-        const newOriginY = origin.y + dy;
-        // Recalculate all points relative to new origin
-        const adjustedPoints = newPoints.map(([px, py], i) =>
-          i === 0 ? [0, 0] : [Math.round(px - dx), Math.round(py - dy)]
-        );
-        const endPt = adjustedPoints[adjustedPoints.length - 1];
-        updateElement(endpointDragElementId, {
-          x: Math.round(newOriginX),
-          y: Math.round(newOriginY),
-          width: endPt[0],
-          height: endPt[1],
-          points: adjustedPoints
-        });
-      } else {
-        // Move the end point; origin (start) stays fixed
-        const lastIdx = newPoints.length - 1;
-        const newEndX = Math.round(snapped.x - origin.x);
-        const newEndY = Math.round(snapped.y - origin.y);
-        newPoints[lastIdx] = [newEndX, newEndY];
-        updateElement(endpointDragElementId, {
-          width: newEndX,
-          height: newEndY,
-          points: newPoints
-        });
-      }
-    }
+    applyEndpointDragAtScenePos(currentScenePos, event, state);
     return;
   }
 
   // 2. Live Element Resizing via 8 Transform Handles
   if (isResizing && resizingElementId && initialResizeBounds) {
-    const dx = currentScenePos.x - startScenePos.x;
-    const dy = currentScenePos.y - startScenePos.y;
-
-    if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
-    gestureHasMoved = true;
-
-    if (!hasSentEditingStart) {
-      
-        sendSelectionUpdate(
-            currentUserName,
-            cursorId,
-            Object.keys(getState().selectedElementIds),
-            Object.keys(dragInitialPositions)
-        );
-
-        hasSentEditingStart = true;
-    }
-}
-
-    const snapStep = getActiveSnapStep(event);
-    let effectiveDx = dx;
-    let effectiveDy = dy;
-    if (snapStep > 1) {
-      effectiveDx = snapToGrid(dx, snapStep);
-      effectiveDy = snapToGrid(dy, snapStep);
-    }
-
-    const targetEl = state.elements.find(el => el.id === resizingElementId);
-    if (targetEl) {
-      const resizedUpdates = resizeElement(
-        targetEl,
-        activeResizeHandle,
-        effectiveDx,
-        effectiveDy,
-        initialResizeBounds,
-        { keepAspectRatio: event.shiftKey }
-      );
-      updateElement(resizingElementId, resizedUpdates);
-    }
+    applyResizeAtScenePos(currentScenePos, event, state);
     return;
   }
 
   // 2. Moving/Dragging Selected Elements
   if (isDraggingElements) {
-    let dx = currentScenePos.x - startScenePos.x;
-    let dy = currentScenePos.y - startScenePos.y;
-
-    if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
-    gestureHasMoved = true;
-
-    if (!hasSentEditingStart) {
-
-        sendSelectionUpdate(
-            currentUserName,
-            cursorId,
-            Object.keys(getState().selectedElementIds),
-            Object.keys(dragInitialPositions)
-        );
-
-        hasSentEditingStart = true;
-    }
-}
-
-    const snapStep = getActiveSnapStep(event);
-    // Element-to-element snapping: active when grid snap is NOT engaged
-    if (snapStep <= 1) {
-      const currentState = getState();
-      const draggingElements = currentState.elements.filter(
-        el => currentState.selectedElementIds[el.id] && !el.isDeleted
-      );
-      const { snapDx, snapDy, guides } = computeSnaps(
-        draggingElements,
-        currentState.elements,
-        currentState.selectedElementIds,
-        currentState.viewport.zoom
-      );
-      setSnapGuides(guides);
-      dx += snapDx;
-      dy += snapDy;
-    } else {
-      dx = snapToGrid(dx, snapStep);
-      dy = snapToGrid(dy, snapStep);
-      clearSnapGuides();
-    }
-
-    // Shift key constraint: lock movement to strictly horizontal or vertical axis
-    if (event.shiftKey) {
-      if (Math.abs(dx) > Math.abs(dy)) {
-        dy = 0;
-      } else {
-        dx = 0;
-      }
-    }
-
-    const updates = {};
-    for (const id in dragInitialPositions) {
-      const initial = dragInitialPositions[id];
-      updates[id] = {
-        x: Math.round(initial.x + dx),
-        y: Math.round(initial.y + dy)
-      };
-    }
-    updateElements(updates);
+    applyElementDragAtScenePos(currentScenePos, event);
     return;
   }
 
@@ -1308,7 +1686,7 @@ function handlePointerMove(event) {
       }
     }
 
-    const hoverHit = hitTestElements(currentScenePos.x, currentScenePos.y, state.elements);
+    const hoverHit = hitTestElements(currentScenePos.x, currentScenePos.y, state.elements, state.viewport.zoom);
     container.style.cursor = hoverHit ? 'move' : 'default';
   }
 }
@@ -1340,105 +1718,47 @@ function handlePointerUp(event) {
 
   const state = getState();
 
+  // Handle release while still waiting for async collaborative lock approval.
+  if (pendingPointerGesture) {
+    if (!pendingPointerGesture.completed) {
+      const movedDist = Math.hypot(
+        pendingPointerGesture.latestScenePos.x - pendingPointerGesture.startScenePos.x,
+        pendingPointerGesture.latestScenePos.y - pendingPointerGesture.startScenePos.y
+      );
+      if (movedDist < 1) {
+        // Pure click without drag movement: release the lock once granted and stop.
+        abortPendingPointerGesture();
+      } else {
+        // Fast drag released before WS lock ack: complete the move as soon as lock arrives.
+        pendingPointerGesture.completed = true;
+      }
+    }
+    return;
+  }
+
   // 0a. Finalize Bend-Point Dragging
   if (isDraggingBendPoint) {
-    if (gestureHasMoved && beforeGestureSnapshot) {
-      pushUndoSnapshot(beforeGestureSnapshot, getState());
-    }
-
-    // Release the collaborative lock acquired for bend-point editing.
-    finishCollaborativeLockGesture();
-    
-    isDraggingBendPoint = false;
-    bendPointElementId = null;
-    bendPointIndex = null;
-    bendPointInitialPoints = null;
-    bendPointInitialOrigin = null;
-    beforeGestureSnapshot = null;
-    gestureHasMoved = false;
-    if (container) container.style.cursor = 'default';
+    finalizeBendPointDragGesture(container);
     return;
   }
 
   // 0. Finalize Endpoint Dragging
   if (isDraggingEndpoint) {
-    if (gestureHasMoved && beforeGestureSnapshot) {
-      pushUndoSnapshot(beforeGestureSnapshot, getState());
-    }
-
-    // Release the collaborative lock acquired for endpoint editing.
-    finishCollaborativeLockGesture();
-    
-    isDraggingEndpoint = false;
-    endpointDragElementId = null;
-    endpointDragHandle = null;
-    endpointDragInitialPoints = null;
-    endpointDragInitialOrigin = null;
-    beforeGestureSnapshot = null;
-    gestureHasMoved = false;
-    if (container) container.style.cursor = 'default';
+    finalizeEndpointDragGesture(container);
     return;
   }
 
   // 1. Finalize Resizing
   if (isResizing) {
-    if (resizingElementId) {
-      const el = state.elements.find(item => item.id === resizingElementId);
-      if (el) {
-        const normalized = normalizeElementBounds(el);
-        updateElement(resizingElementId, normalized);
-      }
-    }
-
-    if (gestureHasMoved && beforeGestureSnapshot) {
-      pushUndoSnapshot(beforeGestureSnapshot, getState());
-    }
-    beforeGestureSnapshot = null;
-    gestureHasMoved = false;
-    
-    // Release the collaborative lock acquired for resizing.
-    finishCollaborativeLockGesture();
-
-    isResizing = false;
-    activeResizeHandle = null;
-    resizingElementId = null;
-    initialResizeBounds = null;
-    if (container) {
-      container.style.cursor = 'default';
-    }
+    finalizeResizeGesture(container, state);
     return;
   }
 
   // 2. Finalize Dragging Elements
-if (isDraggingElements) {
-    clearSnapGuides();
-
-    // Release collaborative locks acquired for this drag.
-    finishCollaborativeLockGesture();
-
-    // Notify other collaborators that editing has stopped.
-    if (hasSentEditingStart) {
-        sendSelectionUpdate(
-            currentUserName,
-            cursorId,
-            Object.keys(state.selectedElementIds),
-            []
-        );
-    }
-
-    hasSentEditingStart = false;
-
-    if (gestureHasMoved && beforeGestureSnapshot) {
-        pushUndoSnapshot(beforeGestureSnapshot, getState());
-    }
-
-    beforeGestureSnapshot = null;
-    gestureHasMoved = false;
-
-    isDraggingElements = false;
-    dragInitialPositions = {};
+  if (isDraggingElements) {
+    finalizeElementDragGesture();
     return;
-}
+  }
 
   // 3. Finalize Marquee Selection Box
   if (isMarqueeSelecting) {
@@ -1492,6 +1812,65 @@ if (isDraggingElements) {
   onShapeCommitted();
 }
 
+// Safely resets any in-flight pointer gesture or lock reservation on pointercancel.
+function handlePointerCancel(event) {
+  const container = canvasElements.container;
+  if (container && container.releasePointerCapture && event && event.pointerId !== undefined) {
+    try {
+      if (container.hasPointerCapture(event.pointerId)) {
+        container.releasePointerCapture(event.pointerId);
+      }
+    } catch (err) {}
+  }
+
+  if (pendingPointerGesture) {
+    console.warn("[DRAG DEBUG] Pointer gesture cancelled while awaiting lock", {
+      elementIds: pendingPointerGesture.elementIds
+    });
+    abortPendingPointerGesture();
+  }
+
+  const state = getState();
+  if (isDraggingBendPoint) {
+    finalizeBendPointDragGesture(container);
+  } else if (isDraggingEndpoint) {
+    finalizeEndpointDragGesture(container);
+  } else if (isResizing) {
+    finalizeResizeGesture(container, state);
+  } else if (isDraggingElements) {
+    finalizeElementDragGesture();
+  }
+
+  isPanning = false;
+  isSpacePressed = false;
+  isMarqueeSelecting = false;
+  isDrawing = false;
+  currentDraft = null;
+  clearDraftElement();
+  clearSnapGuides();
+  if (container) {
+    updateCanvasCursor(state.activeTool.type);
+  }
+}
+
+// Cleans up active pointer gestures if browser focus is stolen before pointerup arrives.
+function handleWindowBlur() {
+  if (
+    !pendingPointerGesture &&
+    !isDraggingElements &&
+    !isResizing &&
+    !isDraggingEndpoint &&
+    !isDraggingBendPoint &&
+    !isDrawing &&
+    !isMarqueeSelecting &&
+    !isPanning &&
+    !isSpacePressed
+  ) {
+    return;
+  }
+  handlePointerCancel(null);
+}
+
 // Handles double-click events and checks collaborative lock ownership.
 function handleDoubleClick(event) {
 
@@ -1517,7 +1896,8 @@ function handleDoubleClick(event) {
     const hitElement = hitTestElements(
         scenePos.x,
         scenePos.y,
-        state.elements
+        state.elements,
+        state.viewport.zoom
     );
 
     if (!hitElement) return;
@@ -1603,7 +1983,7 @@ function handleContextMenu(event) {
   const scenePos = screenToScene(event.clientX, event.clientY, state.viewport, containerRect);
 
   // Use the inclusive version so right-clicking a locked element still offers Unlock.
-  const hitElement = hitTestElementsIncludingLocked(scenePos.x, scenePos.y, state.elements);
+  const hitElement = hitTestElementsIncludingLocked(scenePos.x, scenePos.y, state.elements, state.viewport.zoom);
 
   if (hitElement) {
     if (hitElement.isLocked) {
@@ -1785,15 +2165,15 @@ async function initializeApp() {
   // Attach window resize listener.
   window.addEventListener('resize', resizeCanvases);
 
-  // Attach pointer events to both container and window to guarantee pointerup/cancel never get lost
+  // Attach pointer events to container and window; handle pointercancel and window blur explicitly
   const container = canvasElements.container;
   container.addEventListener('pointerdown', handlePointerDown);
   window.addEventListener('pointermove', handlePointerMove);
   window.addEventListener('pointerup', handlePointerUp);
-  container.addEventListener('pointerup', handlePointerUp);
-  window.addEventListener('pointercancel', handlePointerUp);
-  container.addEventListener('pointercancel', handlePointerUp);
+  window.addEventListener('pointercancel', handlePointerCancel);
+  container.addEventListener('pointercancel', handlePointerCancel);
   window.addEventListener('mouseup', handlePointerUp);
+  window.addEventListener('blur', handleWindowBlur);
   container.addEventListener('dblclick', handleDoubleClick);
 
   // Right-click context menu listener
@@ -1933,7 +2313,7 @@ function resetCollaborationPresenceUI() {
 // Connect to an authorized drawing room using short-lived server-issued credentials.
 async function connectAuthorizedRoom(targetRoomId) {
     await disconnectDrawingRoom().catch(() => {});
-    collaborativeLocks.clear();
+    resetCollaborationLockState();
     remoteCursors.forEach(el => el.remove());
     remoteCursors.clear();
     remoteSelections.clear();
@@ -2143,6 +2523,14 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
 
             // The backend's accepted update is authoritative at equal versions too.
             if (!existing || incomingVersion >= existingVersion) {
+                if (existing && (existing.x !== incoming.x || existing.y !== incoming.y) && incoming.version === existing.version) {
+                    console.warn("[DRAG DEBUG] Server restored authoritative element position", {
+                        elementId: incoming.id,
+                        version: incoming.version,
+                        from: { x: existing.x, y: existing.y },
+                        to: { x: incoming.x, y: incoming.y }
+                    });
+                }
                 elementsMap.set(incoming.id, incoming);
             }
         }
@@ -2233,6 +2621,15 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
     }
 
     if (message.action === "LOCKED") {
+        const isMine = message.clientId === cursorId;
+        if (isMine || (pendingPointerGesture && pendingPointerGesture.elementIds.includes(message.elementId))) {
+            console.log("[DRAG DEBUG] Lock response", {
+                elementId: message.elementId,
+                action: message.action,
+                granted: isMine,
+                owner: message.username
+            });
+        }
 
         collaborativeLocks.set(message.elementId, {
             sessionId: message.sessionId,
@@ -2251,6 +2648,8 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
                 releaseAfterGrant.delete(message.elementId);
                 const neededForPendingOp =
                     pendingTextEditElementId === message.elementId ||
+                    (pendingPointerGesture &&
+                     pendingPointerGesture.elementIds.includes(message.elementId)) ||
                     (pendingHistoryOperation &&
                      pendingHistoryOperation.affectedIds.includes(message.elementId)) ||
                     (pendingDeleteOperation &&
@@ -2278,6 +2677,7 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
                     currentLock?.clientId === cursorId &&
                     !activeGestureLockIds.has(message.elementId) &&
                     pendingTextEditElementId !== message.elementId &&
+                    !(pendingPointerGesture && pendingPointerGesture.elementIds.includes(message.elementId)) &&
                     !(pendingHistoryOperation && pendingHistoryOperation.affectedIds.includes(message.elementId)) &&
                     !(pendingDeleteOperation && pendingDeleteOperation.selectedIds.includes(message.elementId))
                 ) {
@@ -2288,6 +2688,37 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
             }, 15000);
 
             lockReservationTimers.set(message.elementId, timerId);
+
+            // Resume or complete pending pointer gesture once all affected locks are owned.
+            if (
+                pendingPointerGesture &&
+                pendingPointerGesture.elementIds.includes(message.elementId)
+            ) {
+                const allReady = pendingPointerGesture.elementIds.every(id => {
+                    const l = collaborativeLocks.get(id);
+                    return l && l.clientId === cursorId && !releasingLocks.has(id);
+                });
+
+                if (allReady) {
+                    const op = pendingPointerGesture;
+                    pendingPointerGesture = null;
+                    if (op.timeoutId) {
+                        clearTimeout(op.timeoutId);
+                    }
+                    activateLockOwnedIds(op.elementIds);
+                    if (op.completed) {
+                        op.onComplete(op);
+                    } else {
+                        op.onActivate();
+                        if (
+                            typeof op.onApplyMove === 'function' &&
+                            (op.latestScenePos.x !== op.startScenePos.x || op.latestScenePos.y !== op.startScenePos.y)
+                        ) {
+                            op.onApplyMove(op.latestScenePos, op.lastEventMeta);
+                        }
+                    }
+                }
+            }
 
             // Execute pending Undo/Redo once all affected element locks are owned.
             if (
@@ -2380,6 +2811,14 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
                 pendingTextEditElementId = null;
             }
             if (
+                pendingPointerGesture &&
+                pendingPointerGesture.elementIds.includes(message.elementId)
+            ) {
+                abortPendingPointerGesture(
+                    `Cannot ${pendingPointerGesture.actionLabel}: ${message.username || 'another collaborator'} is currently editing an affected element.`
+                );
+            }
+            if (
                 pendingHistoryOperation &&
                 pendingHistoryOperation.affectedIds.includes(message.elementId)
             ) {
@@ -2417,6 +2856,12 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
                 ensureCollaborativeLocks([message.elementId]);
             }
             if (
+                pendingPointerGesture &&
+                pendingPointerGesture.elementIds.includes(message.elementId)
+            ) {
+                ensureCollaborativeLocks([message.elementId]);
+            }
+            if (
                 pendingHistoryOperation &&
                 pendingHistoryOperation.affectedIds.includes(message.elementId)
             ) {
@@ -2433,6 +2878,10 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
     } else if (message.action === "DENIED") {
 
         if (message.clientId === cursorId) {
+            console.warn("[DRAG DEBUG] Lock response DENIED", {
+                elementId: message.elementId,
+                granted: false
+            });
 
             pendingLockRequests.delete(message.elementId);
             deniedLockRequests.add(message.elementId);
@@ -2447,6 +2896,15 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
                     "Cannot edit: another collaborator currently owns this element."
                 );
                 pendingTextEditElementId = null;
+            }
+
+            if (
+                pendingPointerGesture &&
+                pendingPointerGesture.elementIds.includes(message.elementId)
+            ) {
+                abortPendingPointerGesture(
+                    `Cannot ${pendingPointerGesture.actionLabel}: another collaborator currently owns an affected element.`
+                );
             }
 
             if (
@@ -2479,6 +2937,8 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
 },
 (sessionInfo) => {
     if (sessionInfo?.clientId) {
+        // Always reset local lock maps across WS connect/reconnects so pre-disconnect locks never linger.
+        resetCollaborationLockState();
         cursorId = sessionInfo.clientId;
     }
     if (sessionInfo?.username) {
@@ -2661,7 +3121,7 @@ if (!elementsChanged) {
         pendingDeletions.clear();
 
         if (upserts.length > 0 || Object.keys(deletions).length > 0) {
-
+            lastDrawingDeltaSentAt = Date.now();
             sendDrawingDelta(
                 currentUserName,
                 upserts,
@@ -2687,7 +3147,7 @@ initCollaborationAccess({
     },
     onDisconnectRoom: async () => {
         await disconnectDrawingRoom().catch(() => {});
-        collaborativeLocks.clear();
+        resetCollaborationLockState();
         remoteCursors.forEach(el => el.remove());
         remoteCursors.clear();
         remoteSelections.clear();

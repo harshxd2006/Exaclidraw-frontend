@@ -1,13 +1,11 @@
-import { getAuthHeaders, clearAuthSession } from "./auth-api.js";
-
-const API_BASE_URL = "http://localhost:8080/api";
+import { apiFetch, clearAuthSession } from "./auth-api.js";
+import { API_BASE_URL } from "../../core/config.js";
 
 async function authedFetch(url, options = {}) {
-    const response = await fetch(url, {
+    const response = await apiFetch(url, {
         ...options,
         headers: {
             "Content-Type": "application/json",
-            ...getAuthHeaders(),
             ...(options.headers || {})
         }
     });

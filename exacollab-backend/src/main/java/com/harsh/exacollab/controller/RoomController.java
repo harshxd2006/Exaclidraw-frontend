@@ -11,8 +11,11 @@ import com.harsh.exacollab.entity.RoomRole;
 import com.harsh.exacollab.repository.RoomRepository;
 import com.harsh.exacollab.security.AuthenticatedUserPrincipal;
 import com.harsh.exacollab.security.SecurityUtils;
+import com.harsh.exacollab.service.RateLimitService;
 import com.harsh.exacollab.service.RoomAuthorizationService;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -35,12 +38,22 @@ public class RoomController {
 
     private final RoomAuthorizationService roomAuthorizationService;
     private final RoomRepository roomRepository;
+    private final RateLimitService rateLimitService;
 
     public RoomController(
             RoomAuthorizationService roomAuthorizationService,
             RoomRepository roomRepository) {
+        this(roomAuthorizationService, roomRepository, new RateLimitService());
+    }
+
+    @Autowired
+    public RoomController(
+            RoomAuthorizationService roomAuthorizationService,
+            RoomRepository roomRepository,
+            RateLimitService rateLimitService) {
         this.roomAuthorizationService = roomAuthorizationService;
         this.roomRepository = roomRepository;
+        this.rateLimitService = rateLimitService;
     }
 
     @PostMapping
@@ -136,6 +149,7 @@ public class RoomController {
             @Valid @RequestBody(required = false) CreateInviteRequest request,
             Authentication authentication) {
         AuthenticatedUserPrincipal user = SecurityUtils.requireUser(authentication);
+        rateLimitService.checkInviteCreate(user.userId());
         int expiresInHours = request != null ? request.getExpiresInHours() : 24;
         Integer maxUses = (request != null && request.getMaxUses() != null) ? request.getMaxUses() : 1;
         RoomAuthorizationService.CreatedInvite invite = roomAuthorizationService.createInvite(
@@ -167,8 +181,10 @@ public class RoomController {
     @PostMapping("/invites/accept")
     public ResponseEntity<RoomSummaryResponse> acceptInvite(
             @Valid @RequestBody AcceptInviteRequest request,
-            Authentication authentication) {
+            Authentication authentication,
+            HttpServletRequest httpRequest) {
         AuthenticatedUserPrincipal user = SecurityUtils.requireUser(authentication);
+        rateLimitService.checkInviteAccept(user.userId(), httpRequest);
         RoomAuthorizationService.RoomWithRole joined = roomAuthorizationService.acceptInvite(
                 request.getRoomId().trim(),
                 request.getInviteToken(),

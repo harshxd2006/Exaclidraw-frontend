@@ -1,0 +1,138 @@
+/* ==========================================================================
+   Application Layout Stylesheet
+   Organizes the viewport and floating UI layers above the two canvases.
+   ========================================================================== */
+
+#app {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* Base class for all floating UI layers sitting on top of the canvases */
+.ui-layer {
+  position: absolute;
+  z-index: 10;
+  pointer-events: none; /* Let clicks fall through transparent margins to the canvas */
+}
+
+/* Ensure interactive child elements inside UI containers receive pointer events */
+.ui-layer > * {
+  pointer-events: auto;
+}
+
+/* Unified topbar grid: Room controls (left), Drawing toolbar (center), User/View/Export (right) */
+.topbar-container {
+  top: 12px;
+  left: 12px;
+  right: 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  z-index: 300; /* Must be above properties panel and floating panels */
+}
+
+/* Center toolbar pill sits in its dedicated grid track without overlapping topbar controls */
+.toolbar-container {
+  position: relative;
+  grid-column: 2;
+  justify-self: center;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  z-index: 20;
+  pointer-events: auto;
+}
+
+/* Left properties panel — hidden until an element is selected */
+.properties-panel-container {
+  top: 76px;
+  left: 12px;
+  z-index: 50;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Override `.ui-layer > *` while the properties panel is hidden so canvas clicks fall through */
+.properties-panel-container:not([data-visible="true"]),
+.properties-panel-container:not([data-visible="true"]) > * {
+  pointer-events: none;
+}
+
+.properties-panel-container[data-visible="true"],
+.properties-panel-container[data-visible="true"] > * {
+  pointer-events: auto;
+}
+
+@media (max-width: 1200px) {
+  .topbar-container {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    row-gap: 8px;
+    column-gap: 10px;
+  }
+
+  .toolbar-container {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: center;
+    overflow-x: auto;
+  }
+
+  .properties-panel-container {
+    top: 118px;
+  }
+}
+
+@media (max-width: 768px) {
+  .topbar-container {
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto auto;
+    row-gap: 6px;
+  }
+
+  .toolbar-container {
+    grid-column: 1;
+    grid-row: 3;
+    justify-self: center;
+  }
+
+  .properties-panel-container {
+    top: 152px;
+  }
+}
+
+/* Bottom-left zoom controls (+, -, 100%) */
+.zoom-controls-container {
+  bottom: 12px;
+  left: 12px;
+}
+
+/* Bottom-right status bar / hints */
+.status-bar-container {
+  bottom: 12px;
+  right: 12px;
+}
+
+/* Context menu overlay */
+.context-menu-container {
+  top: 0;
+  left: 0;
+  display: none;
+}
+
+/* Modal dialogs overlay */
+.dialogs-container {
+  top: 0;
+  left: 0;
+  width: 100vw;
+  height: 100vh;
+  display: none;
+}

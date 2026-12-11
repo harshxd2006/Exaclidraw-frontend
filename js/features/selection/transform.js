@@ -119,9 +119,29 @@ export function hitTestTransformHandles(sceneX, sceneY, element, zoom = 1.0) {
     return null;
   }
 
+  // Never let outer resize handle hit margins steal clicks from the interior body of small/text shapes.
+  const minX = Math.min(element.x, element.x + element.width);
+  const minY = Math.min(element.y, element.y + element.height);
+  const maxX = Math.max(element.x, element.x + element.width);
+  const maxY = Math.max(element.y, element.y + element.height);
+  const boxW = maxX - minX;
+  const boxH = maxY - minY;
+  const innerInsetX = Math.min(4 / zoom, boxW * 0.15);
+  const innerInsetY = Math.min(4 / zoom, boxH * 0.15);
+  if (
+    boxW > 2 &&
+    boxH > 2 &&
+    sceneX > minX + innerInsetX &&
+    sceneX < maxX - innerInsetX &&
+    sceneY > minY + innerInsetY &&
+    sceneY < maxY - innerInsetY
+  ) {
+    return null;
+  }
+
   const handles = getTransformHandles(element, zoom);
-  // Add a generous 12px / zoom hit margin so corner and edge handles are effortless to grab.
-  const hitMargin = 12 / zoom;
+  // Keep a generous outward grab margin around each 8px handle square.
+  const hitMargin = 10 / zoom;
 
   // Check CORNER handles first because corners take grab priority over edge middles.
   const CORNER_HANDLES = ['nw', 'ne', 'se', 'sw'];
@@ -418,7 +438,7 @@ export function hitTestLineEndpointHandles(sceneX, sceneY, element, zoom = 1.0) 
   const handles = getLineEndpointHandles(element, zoom);
   if (!handles) return null;
 
-  const hitRadius = 14 / zoom;
+  const hitRadius = 9 / Math.max(zoom, 0.1);
 
   for (const key of ['start', 'end']) {
     const h = handles[key];
@@ -438,12 +458,16 @@ export function getLineMidpointHandles(element, zoom = 1.0) {
   if (!points || points.length < 2) return [];
 
   const size = 7 / zoom;
+  const minSegmentLengthForMidpoint = 60 / Math.max(zoom, 0.1);
   const handles = [];
   for (let i = 0; i < points.length - 1; i++) {
     const ax = element.x + points[i][0];
     const ay = element.y + points[i][1];
     const bx = element.x + points[i + 1][0];
     const by = element.y + points[i + 1][1];
+    if (Math.hypot(bx - ax, by - ay) < minSegmentLengthForMidpoint) {
+      continue;
+    }
     const mx = (ax + bx) / 2;
     const my = (ay + by) / 2;
     handles.push({ cx: mx, cy: my, size, segmentIndex: i });
@@ -472,7 +496,7 @@ export function getLineIntermediateHandles(element, zoom = 1.0) {
 // Hit-tests against segment midpoint handles. Returns { segmentIndex } or null.
 export function hitTestLineMidpointHandles(sceneX, sceneY, element, zoom = 1.0) {
   const handles = getLineMidpointHandles(element, zoom);
-  const hitRadius = 11 / zoom;
+  const hitRadius = 7 / Math.max(zoom, 0.1);
   for (const h of handles) {
     if (Math.hypot(sceneX - h.cx, sceneY - h.cy) <= hitRadius) {
       return { segmentIndex: h.segmentIndex };

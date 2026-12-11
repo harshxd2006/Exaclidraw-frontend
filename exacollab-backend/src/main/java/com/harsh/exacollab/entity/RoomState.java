@@ -29,8 +29,10 @@ public class RoomState {
 
     @JdbcTypeCode(SqlTypes.JSON)
     @Column(name = "deleted_element_versions", columnDefinition = "jsonb", nullable = false)
-
     private Map<String, Long> deletedElementVersions = new HashMap<>();
+
+    @Column(name = "evicted_tombstone_bloom", columnDefinition = "text")
+    private String evictedTombstoneBloom;
 
     public RoomState() {
     }
@@ -73,5 +75,13 @@ public class RoomState {
 
     public void setDeletedElementVersions(Map<String, Long> deletedElementVersions) {
         this.deletedElementVersions = deletedElementVersions;
+    }
+
+    public String getEvictedTombstoneBloom() {
+        return evictedTombstoneBloom;
+    }
+
+    public void setEvictedTombstoneBloom(String evictedTombstoneBloom) {
+        this.evictedTombstoneBloom = evictedTombstoneBloom;
     }
 }

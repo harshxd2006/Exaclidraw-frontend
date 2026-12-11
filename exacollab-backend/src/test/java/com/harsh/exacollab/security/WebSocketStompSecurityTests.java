@@ -205,8 +205,8 @@ class WebSocketStompSecurityTests {
         CursorMessage spoofedCursor = new CursorMessage();
         spoofedCursor.setSender("alice");
         spoofedCursor.setCursorId("server-client-alice");
-        spoofedCursor.setX(100);
-        spoofedCursor.setY(200);
+        spoofedCursor.setX(100.0);
+        spoofedCursor.setY(200.0);
 
         collaborationController.syncCursor(roomId, "sess-bob", bob, spoofedCursor);
 

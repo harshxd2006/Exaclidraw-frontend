@@ -5,7 +5,9 @@ import com.harsh.exacollab.entity.Drawing;
 import com.harsh.exacollab.security.AuthenticatedUserPrincipal;
 import com.harsh.exacollab.security.SecurityUtils;
 import com.harsh.exacollab.service.DrawingService;
+import com.harsh.exacollab.service.RateLimitService;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -25,9 +27,16 @@ import java.util.UUID;
 public class DrawingController {
 
     private final DrawingService drawingService;
+    private final RateLimitService rateLimitService;
 
     public DrawingController(DrawingService drawingService) {
+        this(drawingService, new RateLimitService());
+    }
+
+    @Autowired
+    public DrawingController(DrawingService drawingService, RateLimitService rateLimitService) {
         this.drawingService = drawingService;
+        this.rateLimitService = rateLimitService;
     }
 
     @PostMapping("/api/drawings")
@@ -35,6 +44,7 @@ public class DrawingController {
             @Valid @RequestBody DrawingRequest request,
             Authentication authentication) {
         AuthenticatedUserPrincipal user = SecurityUtils.requireUser(authentication);
+        rateLimitService.checkDrawingSave(user.userId());
         Drawing savedDrawing = drawingService.saveDrawing(request, user.userId());
         return ResponseEntity.status(HttpStatus.CREATED).body(savedDrawing);
     }
@@ -55,6 +65,7 @@ public class DrawingController {
             @Valid @RequestBody DrawingRequest request,
             Authentication authentication) {
         AuthenticatedUserPrincipal user = SecurityUtils.requireUser(authentication);
+        rateLimitService.checkDrawingSave(user.userId());
         Optional<Drawing> updatedDrawing = drawingService.updateDrawingForUser(id, request, user.userId());
         return updatedDrawing.map(ResponseEntity::ok)
                 .orElseGet(() -> ResponseEntity.notFound().build());

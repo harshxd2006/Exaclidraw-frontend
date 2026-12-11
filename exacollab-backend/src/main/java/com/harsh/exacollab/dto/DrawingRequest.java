@@ -13,6 +13,7 @@ public class DrawingRequest {
     private String title;
 
     @NotNull(message = "Drawing data is required")
+    @Size(max = 32, message = "Drawing sceneData cannot exceed 32 top-level keys")
     private Map<String, Object> sceneData;
 
     public DrawingRequest() {

@@ -6,6 +6,7 @@ import com.harsh.exacollab.entity.RoomMember;
 import com.harsh.exacollab.entity.RoomRole;
 import com.harsh.exacollab.listener.WebSocketEventListener;
 import com.harsh.exacollab.repository.DrawingRepository;
+import com.harsh.exacollab.repository.RevokedTokenRepository;
 import com.harsh.exacollab.repository.RoomInviteRepository;
 import com.harsh.exacollab.repository.RoomMemberRepository;
 import com.harsh.exacollab.repository.RoomRepository;
@@ -46,6 +47,9 @@ class ContextStartupSecurityTests {
 
     @MockitoBean
     private UserRepository userRepository;
+
+    @MockitoBean
+    private RevokedTokenRepository revokedTokenRepository;
 
     @MockitoBean
     private DrawingRepository drawingRepository;

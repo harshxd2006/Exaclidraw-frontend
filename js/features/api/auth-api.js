@@ -1,9 +1,19 @@
-const API_BASE_URL = "http://localhost:8080/api";
-const AUTH_TOKEN_KEY = "exacollab-auth-token";
-const AUTH_USER_KEY = "exacollab-auth-user";
+import { API_BASE_URL } from "../../core/config.js";
 
-export function getAuthToken() {
-    return localStorage.getItem(AUTH_TOKEN_KEY);
+const LEGACY_AUTH_TOKEN_KEY = "exacollab-auth-token";
+const AUTH_USER_KEY = "exacollab-auth-user";
+const CSRF_COOKIE_NAME = "XSRF-TOKEN";
+const CSRF_HEADER_NAME = "X-XSRF-TOKEN";
+
+let inMemoryCsrfToken = "";
+
+// Purge any legacy client-stored JWT from pre-R4 sessions.
+try {
+    if (typeof localStorage !== "undefined") {
+        localStorage.removeItem(LEGACY_AUTH_TOKEN_KEY);
+    }
+} catch {
+    // Ignore storage access errors.
 }
 
 export function getStoredUser() {
@@ -16,23 +26,85 @@ export function getStoredUser() {
     }
 }
 
-export function saveAuthSession(token, user) {
-    if (token) {
-        localStorage.setItem(AUTH_TOKEN_KEY, token);
-    }
+export function saveAuthSession(user) {
     if (user) {
         localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
     }
 }
 
 export function clearAuthSession() {
-    localStorage.removeItem(AUTH_TOKEN_KEY);
+    localStorage.removeItem(LEGACY_AUTH_TOKEN_KEY);
     localStorage.removeItem(AUTH_USER_KEY);
 }
 
-export function getAuthHeaders() {
-    const token = getAuthToken();
-    return token ? { Authorization: `Bearer ${token}` } : {};
+function readCookie(name) {
+    if (typeof document === "undefined" || !document.cookie) {
+        return "";
+    }
+    const parts = document.cookie.split("; ");
+    for (const part of parts) {
+        const eqIdx = part.indexOf("=");
+        if (eqIdx === -1) continue;
+        const cookieName = part.slice(0, eqIdx);
+        if (cookieName === name) {
+            try {
+                return decodeURIComponent(part.slice(eqIdx + 1));
+            } catch {
+                return part.slice(eqIdx + 1);
+            }
+        }
+    }
+    return "";
+}
+
+function captureCsrfFromResponse(response, payload = null) {
+    const headerToken = response?.headers?.get(CSRF_HEADER_NAME);
+    if (headerToken) {
+        inMemoryCsrfToken = headerToken.trim();
+    } else if (payload && typeof payload.csrfToken === "string" && payload.csrfToken) {
+        inMemoryCsrfToken = payload.csrfToken.trim();
+    }
+}
+
+export function getCurrentCsrfToken() {
+    return readCookie(CSRF_COOKIE_NAME) || inMemoryCsrfToken || "";
+}
+
+export async function ensureCsrfToken() {
+    const existing = getCurrentCsrfToken();
+    if (existing) {
+        return existing;
+    }
+
+    const response = await fetch(`${API_BASE_URL}/auth/csrf`, {
+        method: "GET",
+        credentials: "include"
+    });
+    const data = await response.json().catch(() => null);
+    captureCsrfFromResponse(response, data);
+    return getCurrentCsrfToken();
+}
+
+export async function apiFetch(url, options = {}) {
+    const method = (options.method || "GET").toUpperCase();
+    const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+
+    const headers = { ...(options.headers || {}) };
+    if (isMutating && !headers[CSRF_HEADER_NAME]) {
+        const csrfToken = await ensureCsrfToken();
+        if (csrfToken) {
+            headers[CSRF_HEADER_NAME] = csrfToken;
+        }
+    }
+
+    const response = await fetch(url, {
+        ...options,
+        credentials: "include",
+        headers
+    });
+
+    captureCsrfFromResponse(response);
+    return response;
 }
 
 async function parseError(response, fallback) {
@@ -41,7 +113,7 @@ async function parseError(response, fallback) {
 }
 
 export async function registerUser(username, password) {
-    const response = await fetch(`${API_BASE_URL}/auth/register`, {
+    const response = await apiFetch(`${API_BASE_URL}/auth/register`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username, password })
@@ -52,12 +124,12 @@ export async function registerUser(username, password) {
     }
 
     const data = await response.json();
-    saveAuthSession(data.token, data.user);
+    saveAuthSession(data.user);
     return data;
 }
 
 export async function loginUser(username, password) {
-    const response = await fetch(`${API_BASE_URL}/auth/login`, {
+    const response = await apiFetch(`${API_BASE_URL}/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username, password })
@@ -68,18 +140,22 @@ export async function loginUser(username, password) {
     }
 
     const data = await response.json();
-    saveAuthSession(data.token, data.user);
+    saveAuthSession(data.user);
     return data;
 }
 
-export async function fetchCurrentUser() {
-    const token = getAuthToken();
-    if (!token) {
-        return null;
+export async function logoutUser() {
+    try {
+        await apiFetch(`${API_BASE_URL}/auth/logout`, { method: "POST" });
+    } finally {
+        clearAuthSession();
+        inMemoryCsrfToken = "";
     }
+}
 
-    const response = await fetch(`${API_BASE_URL}/auth/me`, {
-        headers: getAuthHeaders()
+export async function fetchCurrentUser() {
+    const response = await apiFetch(`${API_BASE_URL}/auth/me`, {
+        method: "GET"
     });
 
     if (response.status === 401 || response.status === 403) {
@@ -92,21 +168,13 @@ export async function fetchCurrentUser() {
     }
 
     const user = await response.json();
-    saveAuthSession(token, user);
+    saveAuthSession(user);
     return user;
 }
 
 export async function requestWsTicket() {
-    const token = getAuthToken();
-    if (!token) {
-        const err = new Error("Authentication required");
-        err.status = 401;
-        throw err;
-    }
-
-    const response = await fetch(`${API_BASE_URL}/auth/ws-ticket`, {
-        method: "POST",
-        headers: getAuthHeaders()
+    const response = await apiFetch(`${API_BASE_URL}/auth/ws-ticket`, {
+        method: "POST"
     });
 
     if (response.status === 401 || response.status === 403) {
@@ -122,4 +190,3 @@ export async function requestWsTicket() {
 
     return response.json();
 }
-

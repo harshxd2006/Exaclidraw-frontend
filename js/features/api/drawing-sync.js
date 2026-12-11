@@ -1,6 +1,7 @@
 
 import { Client } from "@stomp/stompjs";
 import { requestWsTicket } from "./auth-api.js";
+import { WS_BASE_URL } from "../../core/config.js";
 
 let stompClient = null;
 let drawingSubscription = null;
@@ -37,14 +38,14 @@ export function connectDrawingRoom(
 
     stompClient = new Client({
 
-        brokerURL: "ws://localhost:8080/ws",
+        brokerURL: WS_BASE_URL,
 
         reconnectDelay: 3000,
 
         beforeConnect: async () => {
             try {
                 const ticketData = await requestWsTicket();
-                stompClient.brokerURL = `ws://localhost:8080/ws?ticket=${encodeURIComponent(ticketData.ticket)}`;
+                stompClient.brokerURL = `${WS_BASE_URL}?ticket=${encodeURIComponent(ticketData.ticket)}`;
                 if (onSessionEstablished) {
                     onSessionEstablished({
                         clientId: ticketData.clientId,

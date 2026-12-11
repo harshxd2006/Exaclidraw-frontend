@@ -11,6 +11,8 @@ import com.harsh.exacollab.repository.RoomRepository;
 import com.harsh.exacollab.repository.RoomStateRepository;
 import com.harsh.exacollab.repository.UserRepository;
 import com.harsh.exacollab.security.WsSessionRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
@@ -32,6 +34,7 @@ import java.util.regex.Pattern;
 @Service
 public class RoomAuthorizationService {
 
+    private static final Logger log = LoggerFactory.getLogger(RoomAuthorizationService.class);
     private static final Pattern ROOM_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]{3,80}$");
 
     private final RoomRepository roomRepository;
@@ -265,8 +268,12 @@ public class RoomAuthorizationService {
             throw new IllegalArgumentException("Target username is required");
         }
         RoomRole assignedRole = (role == null || role == RoomRole.OWNER) ? RoomRole.EDITOR : role;
-        User targetUser = userRepository.findByUsernameLower(targetUsername.trim().toLowerCase(Locale.ROOT))
-                .orElseThrow(() -> new IllegalArgumentException("User not found"));
+        Optional<User> targetUserOpt = userRepository.findByUsernameLower(targetUsername.trim().toLowerCase(Locale.ROOT));
+        if (targetUserOpt.isEmpty() || !targetUserOpt.get().isEnabled()) {
+            log.warn("[Room] Member add rejected in room {}: target account is missing or unavailable", roomId);
+            throw new IllegalArgumentException("Unable to add member to this room");
+        }
+        User targetUser = targetUserOpt.get();
 
         Optional<RoomMember> existing = roomMemberRepository.findByRoomIdAndUserId(roomId, targetUser.getId());
         if (existing.isPresent()) {
@@ -288,7 +295,7 @@ public class RoomAuthorizationService {
                 .map(member -> {
                     String username = userRepository.findById(member.getUserId())
                             .map(User::getUsername)
-                            .orElse("Unknown");
+                            .orElse("Member");
                     return new MemberSummary(member.getUserId(), username, member.getRole());
                 })
                 .toList();
@@ -325,7 +332,7 @@ public class RoomAuthorizationService {
 
         String username = userRepository.findById(targetUserId)
                 .map(User::getUsername)
-                .orElse("Unknown");
+                .orElse("Member");
         return new MemberSummary(targetUserId, username, newRole);
     }
 

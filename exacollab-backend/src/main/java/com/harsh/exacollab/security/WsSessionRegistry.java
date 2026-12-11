@@ -20,10 +20,21 @@ public class WsSessionRegistry {
     private final Map<String, SessionInfo> sessions = new ConcurrentHashMap<>();
 
     public void registerSession(String sessionId, UUID userId, String username, String clientId) {
+        registerSession(sessionId, userId, username, clientId, null, 0L);
+    }
+
+    public void registerSession(
+            String sessionId,
+            UUID userId,
+            String username,
+            String clientId,
+            String tokenJti,
+            long tokenVersion) {
         if (sessionId == null || sessionId.isBlank() || userId == null || clientId == null) {
             throw new IllegalArgumentException("Invalid WebSocket session registration details");
         }
-        sessions.put(sessionId, new SessionInfo(sessionId, userId, username, clientId));
+        String normalizedJti = (tokenJti != null && !tokenJti.isBlank()) ? tokenJti : null;
+        sessions.put(sessionId, new SessionInfo(sessionId, userId, username, clientId, normalizedJti, tokenVersion));
     }
 
     public Optional<SessionInfo> getSession(String sessionId) {
@@ -69,6 +80,45 @@ public class WsSessionRegistry {
         return matching;
     }
 
+    public List<String> getSessionIdsForTokenJti(String tokenJti) {
+        if (tokenJti == null || tokenJti.isBlank()) {
+            return List.of();
+        }
+        List<String> matching = new ArrayList<>();
+        for (SessionInfo info : sessions.values()) {
+            if (tokenJti.equals(info.tokenJti)) {
+                matching.add(info.sessionId);
+            }
+        }
+        return matching;
+    }
+
+    public List<String> getSessionIdsForUser(UUID userId) {
+        if (userId == null) {
+            return List.of();
+        }
+        List<String> matching = new ArrayList<>();
+        for (SessionInfo info : sessions.values()) {
+            if (info.userId.equals(userId)) {
+                matching.add(info.sessionId);
+            }
+        }
+        return matching;
+    }
+
+    public List<String> getSessionIdsForUserBeforeVersion(UUID userId, long minimumTokenVersion) {
+        if (userId == null) {
+            return List.of();
+        }
+        List<String> matching = new ArrayList<>();
+        for (SessionInfo info : sessions.values()) {
+            if (info.userId.equals(userId) && info.tokenVersion < minimumTokenVersion) {
+                matching.add(info.sessionId);
+            }
+        }
+        return matching;
+    }
+
     public Optional<SessionInfo> removeSession(String sessionId) {
         if (sessionId == null || sessionId.isBlank()) {
             return Optional.empty();
@@ -81,13 +131,23 @@ public class WsSessionRegistry {
         private final UUID userId;
         private final String username;
         private final String clientId;
+        private final String tokenJti;
+        private final long tokenVersion;
         private final Set<String> authorizedRooms = ConcurrentHashMap.newKeySet();
 
-        public SessionInfo(String sessionId, UUID userId, String username, String clientId) {
+        public SessionInfo(
+                String sessionId,
+                UUID userId,
+                String username,
+                String clientId,
+                String tokenJti,
+                long tokenVersion) {
             this.sessionId = sessionId;
             this.userId = userId;
             this.username = username;
             this.clientId = clientId;
+            this.tokenJti = tokenJti;
+            this.tokenVersion = Math.max(0L, tokenVersion);
         }
 
         public String getSessionId() {
@@ -104,6 +164,14 @@ public class WsSessionRegistry {
 
         public String getClientId() {
             return clientId;
+        }
+
+        public String getTokenJti() {
+            return tokenJti;
+        }
+
+        public long getTokenVersion() {
+            return tokenVersion;
         }
     }
 }

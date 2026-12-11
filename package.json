@@ -1,4 +1,7 @@
 {
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build-prod.mjs",
+    "test:security": "node --test tests/*.test.mjs"
+  }
 }
-
