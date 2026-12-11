@@ -3,24 +3,68 @@
    ========================================================================== */
 
 .topbar-container {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
   pointer-events: none;
 }
 
 .topbar-left,
 .topbar-right {
   position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
   pointer-events: auto;
   z-index: 150;
   isolation: isolate;
 }
 
+.topbar-left {
+  grid-column: 1;
+  justify-self: start;
+}
+
 .topbar-right {
-  display: flex;
+  grid-column: 3;
+  justify-self: end;
+}
+
+.topbar-room-group {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
+}
+
+@media (max-width: 1200px) {
+  .topbar-left {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .topbar-right {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+}
+
+@media (max-width: 768px) {
+  .topbar-left {
+    grid-column: 1;
+    grid-row: 1;
+    justify-self: stretch;
+    flex-wrap: wrap;
+  }
+
+  .topbar-right {
+    grid-column: 1;
+    grid-row: 2;
+    justify-self: stretch;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
 }
 
 /* Hamburger button */
@@ -154,15 +198,16 @@
 
 /* Online Collaborators */
 .collaborators-container {
+    height: 34px;
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 6px 12px;
-    margin-right: 12px;
+    gap: 8px;
+    padding: 0 11px;
 
     background-color: var(--color-bg-panel);
     border: 1px solid var(--color-border);
-    border-radius: 20px;
+    border-radius: var(--radius-pill, 9999px);
+    box-shadow: var(--shadow-panel);
 
     color: var(--color-text-main);
     font-size: 12px;

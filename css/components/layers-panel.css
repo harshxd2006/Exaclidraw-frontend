@@ -5,8 +5,8 @@
 
 /* Toggle button (sits in the top-right corner next to Export) */
 #btn-toggle-layers {
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -52,6 +52,18 @@
   /* Animate in/out */
   transform-origin: top right;
   animation: layersPanelIn 0.18s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (max-width: 1200px) {
+  #layers-panel {
+    top: 114px;
+  }
+}
+
+@media (max-width: 768px) {
+  #layers-panel {
+    top: 148px;
+  }
 }
 
 @keyframes layersPanelIn {

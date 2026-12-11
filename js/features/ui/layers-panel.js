@@ -51,12 +51,16 @@ function renderLayersList(state) {
   if (countBadge) countBadge.textContent = count;
 
   if (count === 0) {
-    listEl.innerHTML = `<div class="layers-empty">No elements on canvas</div>`;
+    listEl.replaceChildren();
+    const emptyEl = document.createElement('div');
+    emptyEl.className = 'layers-empty';
+    emptyEl.textContent = 'No elements on canvas';
+    listEl.appendChild(emptyEl);
     return;
   }
 
-  // Render in reverse order: top of stack first
-  const rows = [];
+  // Render in reverse order: top of stack first using safe DOM construction
+  const fragment = document.createDocumentFragment();
   for (let i = visibleElements.length - 1; i >= 0; i--) {
     const el = visibleElements[i];
     const isSelected = !!state.selectedElementIds[el.id];
@@ -66,61 +70,61 @@ function renderLayersList(state) {
     const typeIcon = TYPE_ICONS[el.type] || TYPE_ICONS.rectangle;
     const label = getLayerLabel(el);
 
-    rows.push(`
-      <div class="layer-row${isSelected ? ' is-selected' : ''}${isLocked ? ' is-locked' : ''}"
-           data-id="${el.id}" title="${label}">
-        <button class="layer-vis-btn${isHidden ? ' hidden' : ''}"
-                data-id="${el.id}" data-action="visibility"
-                title="${isHidden ? 'Show element' : 'Hide element'}"
-                aria-label="${isHidden ? 'Show' : 'Hide'}">
-          ${isHidden ? EYE_CLOSED : EYE_OPEN}
-        </button>
-        <span class="layer-type-icon">${typeIcon}</span>
-        <span class="layer-name">${label}</span>
-        <button class="layer-lock-btn${isLocked ? ' locked' : ''}"
-                data-id="${el.id}" data-action="lock"
-                title="${isLocked ? 'Unlock element' : 'Lock element'}"
-                aria-label="${isLocked ? 'Unlock' : 'Lock'}">
-          ${isLocked ? LOCK_ICON : UNLOCK_ICON}
-        </button>
-      </div>
-    `);
+    const row = document.createElement('div');
+    row.className = `layer-row${isSelected ? ' is-selected' : ''}${isLocked ? ' is-locked' : ''}`;
+    row.dataset.id = el.id;
+    row.title = label;
+
+    const visBtn = document.createElement('button');
+    visBtn.type = 'button';
+    visBtn.className = `layer-vis-btn${isHidden ? ' hidden' : ''}`;
+    visBtn.dataset.id = el.id;
+    visBtn.dataset.action = 'visibility';
+    visBtn.title = isHidden ? 'Show element' : 'Hide element';
+    visBtn.setAttribute('aria-label', isHidden ? 'Show' : 'Hide');
+    visBtn.innerHTML = isHidden ? EYE_CLOSED : EYE_OPEN;
+    visBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      const target = getState().elements.find(item => item.id === el.id);
+      if (target) {
+        updateElement(el.id, { isHidden: !target.isHidden });
+      }
+    });
+
+    const iconSpan = document.createElement('span');
+    iconSpan.className = 'layer-type-icon';
+    iconSpan.innerHTML = typeIcon;
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'layer-name';
+    nameSpan.textContent = label;
+
+    const lockBtn = document.createElement('button');
+    lockBtn.type = 'button';
+    lockBtn.className = `layer-lock-btn${isLocked ? ' locked' : ''}`;
+    lockBtn.dataset.id = el.id;
+    lockBtn.dataset.action = 'lock';
+    lockBtn.title = isLocked ? 'Unlock element' : 'Lock element';
+    lockBtn.setAttribute('aria-label', isLocked ? 'Unlock' : 'Lock');
+    lockBtn.innerHTML = isLocked ? LOCK_ICON : UNLOCK_ICON;
+    lockBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      toggleLockElement(el.id);
+    });
+
+    row.addEventListener('click', e => {
+      if (e.target.closest('button')) return;
+      const target = getState().elements.find(item => item.id === el.id);
+      if (target && !target.isLocked) {
+        setSelectedElementIds([el.id]);
+      }
+    });
+
+    row.append(visBtn, iconSpan, nameSpan, lockBtn);
+    fragment.appendChild(row);
   }
 
-  listEl.innerHTML = rows.join('');
-
-  // Bind row click — select element
-  listEl.querySelectorAll('.layer-row').forEach(row => {
-    row.addEventListener('click', e => {
-      // Don't select if clicking a button inside the row
-      if (e.target.closest('button')) return;
-      const id = row.dataset.id;
-      const el = getState().elements.find(el => el.id === id);
-      if (el && !el.isLocked) {
-        setSelectedElementIds([id]);
-      }
-    });
-  });
-
-  // Bind visibility buttons
-  listEl.querySelectorAll('[data-action="visibility"]').forEach(btn => {
-    btn.addEventListener('click', e => {
-      e.stopPropagation();
-      const id = btn.dataset.id;
-      const el = getState().elements.find(el => el.id === id);
-      if (el) {
-        updateElement(id, { isHidden: !el.isHidden });
-      }
-    });
-  });
-
-  // Bind lock buttons
-  listEl.querySelectorAll('[data-action="lock"]').forEach(btn => {
-    btn.addEventListener('click', e => {
-      e.stopPropagation();
-      toggleLockElement(btn.dataset.id);
-    });
-  });
+  listEl.replaceChildren(fragment);
 }
 
 /** Opens or closes the layers panel */

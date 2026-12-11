@@ -9,10 +9,11 @@ import java.util.concurrent.ConcurrentHashMap;
 @Service
 public class RoomLockService {
 
-    private final SimpMessagingTemplate messagingTemplate;
-    
+    private static final int MAX_LOCKS_PER_ROOM = 2000;
 
-    // Stores collaborative locks, separated by room.
+    private final SimpMessagingTemplate messagingTemplate;
+
+    // Stores collaborative locks, separated by room and elementId.
     private final Map<String, Map<String, ElementLock>> roomLocks =
             new ConcurrentHashMap<>();
 
@@ -20,187 +21,160 @@ public class RoomLockService {
         this.messagingTemplate = messagingTemplate;
     }
 
-    // Try to acquire a collaborative lock on an element.
-public boolean tryAcquireLock(
-        String roomId,
-        String elementId,
-        String sessionId,
-        String username,
-        String clientId) {
+    /** Attempts to acquire a collaborative lock bound to the server WebSocket session ID. */
+    public boolean tryAcquireLock(
+            String roomId,
+            String elementId,
+            String sessionId,
+            String username,
+            String clientId) {
 
-    if (roomId == null || roomId.isBlank()
-            || elementId == null || elementId.isBlank()
-            || sessionId == null || sessionId.isBlank()) {
-        return false;
+        if (roomId == null || roomId.isBlank()
+                || elementId == null || elementId.isBlank()
+                || sessionId == null || sessionId.isBlank()
+                || clientId == null || clientId.isBlank()) {
+            return false;
+        }
+
+        Map<String, ElementLock> locks = roomLocks.computeIfAbsent(
+                roomId,
+                key -> new ConcurrentHashMap<>()
+        );
+
+        String safeUsername = (username == null || username.isBlank())
+                ? "User"
+                : username.trim();
+
+        ElementLock existingLock = locks.get(elementId);
+        if (existingLock != null) {
+            return existingLock.sessionId.equals(sessionId);
+        }
+
+        if (locks.size() >= MAX_LOCKS_PER_ROOM) {
+            return false;
+        }
+
+        ElementLock newLock = new ElementLock(sessionId, safeUsername, clientId);
+        existingLock = locks.putIfAbsent(elementId, newLock);
+        if (existingLock != null) {
+            return existingLock.sessionId.equals(sessionId);
+        }
+
+        messagingTemplate.convertAndSend(
+                "/topic/rooms/" + roomId + "/locks",
+                (Object) Map.of(
+                        "action", "LOCKED",
+                        "elementId", elementId,
+                        "username", safeUsername,
+                        "clientId", clientId
+                )
+        );
+
+        return true;
     }
 
-    // Get the lock map for this room.
-    Map<String, ElementLock> locks = roomLocks.computeIfAbsent(
-            roomId,
-            key -> new ConcurrentHashMap<>()
-    );
+    /** Releases a collaborative lock only if owned by the requesting WebSocket session. */
+    public boolean releaseLock(
+            String roomId,
+            String elementId,
+            String sessionId) {
 
-    String safeUsername =
-            username == null || username.isBlank()
-                    ? "Guest"
-                    : username.trim();
+        if (roomId == null || elementId == null || sessionId == null) {
+            return false;
+        }
 
-    // Try to acquire the lock atomically.
-    ElementLock newLock = new ElementLock(sessionId, safeUsername,clientId);
+        Map<String, ElementLock> locks = roomLocks.get(roomId);
+        if (locks == null) {
+            return false;
+        }
 
-    ElementLock existingLock = locks.putIfAbsent(elementId, newLock);
+        ElementLock existingLock = locks.get(elementId);
+        if (existingLock == null || !existingLock.sessionId.equals(sessionId)) {
+            return false;
+        }
 
-    // Another session already owns this lock.
-    if (existingLock != null) {
+        if (!locks.remove(elementId, existingLock)) {
+            return false;
+        }
 
-        // Allow the same session to request its own lock again.
-        return existingLock.sessionId.equals(sessionId);
+        messagingTemplate.convertAndSend(
+                "/topic/rooms/" + roomId + "/locks",
+                (Object) Map.of(
+                        "action", "UNLOCKED",
+                        "elementId", elementId,
+                        "username", existingLock.username,
+                        "clientId", existingLock.clientId
+                )
+        );
+
+        if (locks.isEmpty()) {
+            roomLocks.remove(roomId, locks);
+        }
+
+        return true;
     }
 
-    // Notify everyone in the room that this element is locked.
-   messagingTemplate.convertAndSend(
-        "/topic/rooms/" + roomId + "/locks",
-        (Object) Map.of(
-                "action", "LOCKED",
-                "elementId", elementId,
-                "sessionId", sessionId,
-                "username", safeUsername,
-                "clientId", clientId
-        )
-);
+    /** Checks whether a WebSocket session owns an element lock. */
+    public boolean ownsLock(
+            String roomId,
+            String elementId,
+            String sessionId) {
 
-    return true;
-}
+        if (roomId == null || elementId == null || sessionId == null) {
+            return false;
+        }
 
-// Release a collaborative lock owned by a specific session.
-public boolean releaseLock(
-        String roomId,
-        String elementId,
-        String sessionId) {
+        Map<String, ElementLock> locks = roomLocks.get(roomId);
+        if (locks == null) {
+            return false;
+        }
 
-    // Find the locks belonging to this room.
-    Map<String, ElementLock> locks = roomLocks.get(roomId);
-
-    if (locks == null) {
-        return false;
+        ElementLock lock = locks.get(elementId);
+        return lock != null && lock.sessionId.equals(sessionId);
     }
 
-    // Find the current owner of this element's lock.
-    ElementLock existingLock = locks.get(elementId);
+    /** Releases every collaborative lock owned by a disconnected or evicted session. */
+    public void releaseLocksForSession(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return;
+        }
 
-    if (existingLock == null) {
-        return false;
-    }
+        for (Map.Entry<String, Map<String, ElementLock>> roomEntry : roomLocks.entrySet()) {
+            String roomId = roomEntry.getKey();
+            Map<String, ElementLock> locks = roomEntry.getValue();
 
-    // Only the session that acquired the lock can release it.
-    if (!existingLock.sessionId.equals(sessionId)) {
-        return false;
-    }
+            for (Map.Entry<String, ElementLock> lockEntry : locks.entrySet()) {
+                String elementId = lockEntry.getKey();
+                ElementLock lock = lockEntry.getValue();
 
-    // Remove the lock only if it is still owned by this session.
-    if (!locks.remove(elementId, existingLock)) {
-        return false;
-    }
-
-    // Notify everyone that the element is unlocked.
-    messagingTemplate.convertAndSend(
-            "/topic/rooms/" + roomId + "/locks",
-           (Object) Map.of(
-                    "action", "UNLOCKED",
-                    "elementId", elementId,
-                    "sessionId", sessionId,
-                    "username", existingLock.username
-            )
-    );
-
-    // Remove the room's lock map if it is empty.
-    if (locks.isEmpty()) {
-        roomLocks.remove(roomId, locks);
-    }
-
-    return true;
-}
-
-// Check whether a WebSocket session owns an element lock.
-public boolean ownsLock(
-        String roomId,
-        String elementId,
-        String sessionId) {
-
-    Map<String, ElementLock> locks = roomLocks.get(roomId);
-
-    if (locks == null) {
-        return false;
-    }
-
-    ElementLock lock = locks.get(elementId);
-
-    if (lock == null) {
-        return false;
-    }
-
-    return lock.sessionId.equals(sessionId);
-}
-
-// Release every collaborative lock owned by a disconnected session.
-public void releaseLocksForSession(String sessionId) {
-
-    if (sessionId == null || sessionId.isBlank()) {
-        return;
-    }
-
-    // Check every room.
-    for (Map.Entry<String, Map<String, ElementLock>> roomEntry
-            : roomLocks.entrySet()) {
-
-        String roomId = roomEntry.getKey();
-
-        Map<String, ElementLock> locks = roomEntry.getValue();
-
-        // Find locks owned by this disconnected session.
-        for (Map.Entry<String, ElementLock> lockEntry
-                : locks.entrySet()) {
-
-            String elementId = lockEntry.getKey();
-
-            ElementLock lock = lockEntry.getValue();
-
-            if (lock.sessionId.equals(sessionId)) {
-
-                // Remove only if the lock still belongs to this session.
-                if (locks.remove(elementId, lock)) {
-
+                if (lock.sessionId.equals(sessionId) && locks.remove(elementId, lock)) {
                     messagingTemplate.convertAndSend(
                             "/topic/rooms/" + roomId + "/locks",
-                            (Object)Map.of(
+                            (Object) Map.of(
                                     "action", "UNLOCKED",
                                     "elementId", elementId,
-                                    "sessionId", sessionId,
-                                    "username", lock.username
+                                    "username", lock.username,
+                                    "clientId", lock.clientId
                             )
                     );
                 }
             }
-        }
 
-        // Remove the room entry if no locks remain.
-        if (locks.isEmpty()) {
-            roomLocks.remove(roomId, locks);
+            if (locks.isEmpty()) {
+                roomLocks.remove(roomId, locks);
+            }
         }
     }
-}
 
-    // Information about the collaborator who owns a lock.
     private static class ElementLock {
-
         private final String sessionId;
         private final String username;
         private final String clientId;
 
-        public ElementLock(String sessionId, String username, String clientId) {
+        ElementLock(String sessionId, String username, String clientId) {
             this.sessionId = sessionId;
             this.username = username;
-            this.clientId=clientId;
+            this.clientId = clientId;
         }
     }
 }

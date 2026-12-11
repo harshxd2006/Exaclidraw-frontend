@@ -21,6 +21,9 @@ public class Drawing {
     @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
 
+    @Column(name = "owner_id")
+    private UUID ownerId;
+
     @Column(nullable = false, length = 200)
     private String title;
 
@@ -45,6 +48,14 @@ public class Drawing {
 
     public Map<String, Object> getSceneData() {
         return sceneData;
+    }
+
+    public UUID getOwnerId() {
+        return ownerId;
+    }
+
+    public void setOwnerId(UUID ownerId) {
+        this.ownerId = ownerId;
     }
 
     public void setSceneData(Map<String, Object> sceneData) {

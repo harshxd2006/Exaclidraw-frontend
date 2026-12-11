@@ -4,7 +4,7 @@
 // References Excalidraw's TextEditor overlay in packages/excalidraw/components/TextEditor.tsx
 // ============================================================================
 
-import { getState, addElement, updateElement, setSelectedElementIds, recordSnapshot } from '../../core/state.js';
+import { getState, addElement, updateElement, setSelectedElementIds, recordSnapshot, notify } from '../../core/state.js';
 import { createElement } from '../../core/element-factory.js';
 import { canvasElements } from '../../core/viewport.js';
 import { getFontString, measureText } from '../drawing/text.js';
@@ -224,11 +224,9 @@ export function startTextEditor({
   autoResizeEditor(textarea, fontSize, fontFamily, lineHeight, zoom, isLineLabel);
 
   // Resize automatically as the user types.
-textarea.addEventListener('input', () => {
-  
-
-  autoResizeEditor(textarea, fontSize, fontFamily, lineHeight, zoom);
-});
+  textarea.addEventListener('input', () => {
+    autoResizeEditor(textarea, fontSize, fontFamily, lineHeight, zoom, isLineLabel);
+  });
 
 
 
@@ -386,6 +384,9 @@ export function commitTextEditor() {
   activeEditConfig = null;
   isCommitting = false;
 
+  // Trigger a repaint now that getEditingElementId() returns null so the static canvas renders the committed text.
+  notify();
+
   // Notify main.js that text editing has finished.
   const closeCallback = activeEditorCloseCallback;
   activeEditorCloseCallback = null;
@@ -413,6 +414,9 @@ export function cancelTextEditor() {
   activeTextarea = null;
   activeEditConfig = null;
   isCommitting = false;
+
+  // Trigger a repaint now that getEditingElementId() returns null so the static canvas renders the original text.
+  notify();
 
   // Notify main.js that text editing has finished.
   const closeCallback = activeEditorCloseCallback;

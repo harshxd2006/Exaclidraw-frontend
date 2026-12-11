@@ -14,8 +14,12 @@ import {
 } from '../features/layers/layer-manager.js';
 import {
   recordSnapshot,
+  finalizePendingSnapshot,
   pushUndoSnapshot,
   createSnapshot,
+  peekUndoSnapshot,
+  peekRedoSnapshot,
+  getAffectedElementIds,
   undo as historyUndo,
   redo as historyRedo,
   canUndo,
@@ -97,8 +101,25 @@ export function subscribe(callback) {
   return () => listeners.delete(callback);
 }
 
+// Optional handler allowing the collaboration layer to acquire locks before Undo/Redo.
+let historyActionHandler = null;
+
+// Registers an async/lock-aware wrapper around Undo and Redo actions.
+export function registerHistoryActionHandler(handler) {
+  historyActionHandler = handler;
+}
+
+// Optional handler allowing the collaboration layer to acquire locks before element deletion.
+let deleteActionHandler = null;
+
+// Registers an async/lock-aware wrapper around element deletion.
+export function registerDeleteActionHandler(handler) {
+  deleteActionHandler = handler;
+}
+
 // Emits state update notification to all subscribers.
 export function notify() {
+  finalizePendingSnapshot(state);
   for (const callback of listeners) {
     try {
       callback(state);
@@ -268,17 +289,44 @@ export function setElementProperty(property, value) {
 
 // Deletes all currently selected elements from the scene.
 export function deleteSelectedElements() {
-  const selectedIds = Object.keys(state.selectedElementIds);
+  const existingElementIds = new Set(
+    state.elements.filter(el => el && !el.isDeleted).map(el => el.id)
+  );
+  const selectedIds = Object.keys(state.selectedElementIds).filter(id =>
+    existingElementIds.has(id)
+  );
+
   if (selectedIds.length === 0) {
-    return;
+    return false;
   }
 
-  recordSnapshot(state);
+  const executeLocalDelete = (targetIds = selectedIds) => {
+    const targetSet = new Set(targetIds);
+    const hasTargets = state.elements.some(el => el && targetSet.has(el.id) && !el.isDeleted);
+    if (!hasTargets) {
+      return false;
+    }
 
-  // Remove selected elements from the scene
-  state.elements = state.elements.filter(el => !state.selectedElementIds[el.id]);
-  state.selectedElementIds = {};
-  notify();
+    recordSnapshot(state);
+
+    // Remove targeted elements from the scene
+    state.elements = state.elements.filter(el => !targetSet.has(el.id));
+
+    const nextSelected = { ...state.selectedElementIds };
+    for (const id of targetSet) {
+      delete nextSelected[id];
+    }
+    state.selectedElementIds = nextSelected;
+
+    notify();
+    return true;
+  };
+
+  if (typeof deleteActionHandler === 'function') {
+    return deleteActionHandler(selectedIds, executeLocalDelete);
+  }
+
+  return executeLocalDelete(selectedIds);
 }
 
 // Duplicates all currently selected elements with an offset and selects the new clones.
@@ -353,11 +401,17 @@ export function bringToFront() {
 
 // Rolls back to the previous state snapshot in the undo history stack.
 export function undo() {
+  if (typeof historyActionHandler === 'function') {
+    return historyActionHandler('undo', () => historyUndo(state, notify));
+  }
   return historyUndo(state, notify);
 }
 
 // Replays the next state snapshot in the redo history stack.
 export function redo() {
+  if (typeof historyActionHandler === 'function') {
+    return historyActionHandler('redo', () => historyRedo(state, notify));
+  }
   return historyRedo(state, notify);
 }
 
@@ -483,9 +537,9 @@ export function toggleLockElement(elementId) {
 function applyAlignment(operationFn) {
   const selectedIds = Object.keys(state.selectedElementIds);
   if (selectedIds.length < 2) return;
-  recordSnapshot(state);
   const updates = operationFn(state.elements, state.selectedElementIds);
   if (Object.keys(updates).length > 0) {
+    recordSnapshot(state);
     for (let i = 0; i < state.elements.length; i++) {
       const el = state.elements[i];
       if (updates[el.id]) {
@@ -512,6 +566,9 @@ export {
   recordSnapshot,
   pushUndoSnapshot,
   createSnapshot,
+  peekUndoSnapshot,
+  peekRedoSnapshot,
+  getAffectedElementIds,
   hasClipboardData
 };
 

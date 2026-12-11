@@ -16,6 +16,11 @@ import {
   toggleElementSelection,
   createSnapshot,
   pushUndoSnapshot,
+  peekUndoSnapshot,
+  peekRedoSnapshot,
+  getAffectedElementIds,
+  registerHistoryActionHandler,
+  registerDeleteActionHandler,
   clearHistory,
   notify
 } from './core/state.js';
@@ -59,6 +64,11 @@ import { computeSnaps } from './features/selection/snap-engine.js';
 import { setSnapGuides, clearSnapGuides } from './features/selection/snap-overlay.js';
 import { initFloatingToolbar } from './features/ui/floating-toolbar.js';
 import { initLayersPanel } from './features/ui/layers-panel.js';
+import {
+    handleRoomAccessRevoked,
+    initCollaborationAccess,
+    showAuthModal
+} from './features/ui/collab-auth-ui.js';
 
 import {
     connectDrawingRoom,
@@ -88,7 +98,7 @@ let initialResizeBounds = null;
 let startScenePos = { x: 0, y: 0 };
 let currentDraft = null;
 let dragInitialPositions = {};
-const cursorId = crypto.randomUUID();
+let cursorId = crypto.randomUUID();
 // Stores collaborative locks received from the backend.
 const collaborativeLocks = new Map();
 
@@ -110,6 +120,63 @@ const activeGestureLockIds = new Set();
 // Prevents repeated requests after a lock has been denied.
 const deniedLockRequests = new Set();
 
+// Tracks per-element deferred unlock timers so new gestures/undos can cancel pending releases.
+const deferredReleaseTimers = new Map();
+
+// Tracks elements whose /unlock was sent and is awaiting server UNLOCKED confirmation.
+const releasingLocks = new Set();
+
+// Tracks an in-flight collaborative Undo/Redo waiting for lock ownership.
+let pendingHistoryOperation = null;
+
+// Tracks an in-flight collaborative element deletion waiting for lock ownership.
+let pendingDeleteOperation = null;
+
+// Floating toast banner timer for collaboration lock conflicts.
+let noticeTimer = null;
+
+function showCollaborationNotice(message) {
+    if (!message || typeof document === 'undefined') return;
+
+    let banner = document.getElementById('collab-notice-toast');
+    if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'collab-notice-toast';
+        banner.setAttribute('role', 'status');
+        banner.setAttribute('aria-live', 'polite');
+        Object.assign(banner.style, {
+            position: 'fixed',
+            top: '72px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: '2000',
+            padding: '8px 16px',
+            borderRadius: '8px',
+            background: '#2c2b28',
+            color: '#f7f5f0',
+            fontSize: '13px',
+            fontWeight: '500',
+            boxShadow: '0 6px 20px rgba(0, 0, 0, 0.25)',
+            border: '1px solid rgba(255, 255, 255, 0.12)',
+            pointerEvents: 'none',
+            transition: 'opacity 0.2s ease',
+            opacity: '0'
+        });
+        document.body.appendChild(banner);
+    }
+
+    banner.textContent = message;
+    banner.style.opacity = '1';
+
+    if (noticeTimer) {
+        clearTimeout(noticeTimer);
+    }
+    noticeTimer = setTimeout(() => {
+        banner.style.opacity = '0';
+        noticeTimer = null;
+    }, 3500);
+}
+
 
 // Drawing synchronization queue.
 let syncTimer = null;
@@ -119,7 +186,7 @@ const pendingUpserts = new Map();
 const pendingDeletions = new Map();
 
 
-// Immediately send all pending drawing changes.
+// Immediately send all pending drawing changes. Returns true if a delta was sent.
 function flushPendingDrawingChanges() {
 
     // Cancel the scheduled batch timer.
@@ -139,14 +206,16 @@ function flushPendingDrawingChanges() {
     // Send changes immediately.
     if (upserts.length > 0 || Object.keys(deletions).length > 0) {
 
-        console.log("[Collaboration] Flushing pending drawing changes");
-
         sendDrawingDelta(
             currentUserName,
             upserts,
             deletions
         );
+
+        return true;
     }
+
+    return false;
 }
 
 // Endpoint drag state (for arrow/line head/tail independent dragging)
@@ -296,6 +365,18 @@ function seedDemonstrationElements() {
   clearHistory();
 }
 
+// Sends an unlock request and marks the element as releasing until UNLOCKED returns.
+function releaseLockWithTracking(elementId) {
+    const lock = collaborativeLocks.get(elementId);
+    if (lock && lock.clientId === cursorId) {
+        releasingLocks.add(elementId);
+        const sent = releaseElementLock(elementId);
+        if (!sent) {
+            releasingLocks.delete(elementId);
+        }
+    }
+}
+
 // Checks whether the current browser owns all required element locks.
 function ensureCollaborativeLocks(elementIds) {
 
@@ -310,21 +391,34 @@ function ensureCollaborativeLocks(elementIds) {
 
     for (const elementId of uniqueIds) {
 
+        // Cancel any pending deferred unlock for this element since a new gesture needs it.
+        const deferredTimer = deferredReleaseTimers.get(elementId);
+        if (deferredTimer) {
+            clearTimeout(deferredTimer);
+            deferredReleaseTimers.delete(elementId);
+        }
+
+        // Wait for an in-flight /unlock to complete before re-acquiring.
+        if (releasingLocks.has(elementId)) {
+            allLocksOwned = false;
+            continue;
+        }
+
         const lock = collaborativeLocks.get(elementId);
 
         // This browser already owns the lock.
-if (lock && lock.clientId === cursorId) {
+        if (lock && lock.clientId === cursorId) {
 
-    // Cancel the unused-lock reservation timer.
-    const timerId = lockReservationTimers.get(elementId);
+            // Cancel the unused-lock reservation timer.
+            const timerId = lockReservationTimers.get(elementId);
 
-    if (timerId) {
-        clearTimeout(timerId);
-        lockReservationTimers.delete(elementId);
-    }
+            if (timerId) {
+                clearTimeout(timerId);
+                lockReservationTimers.delete(elementId);
+            }
 
-    continue;
-}
+            continue;
+        }
 
         // Another collaborator owns this lock.
         if (lock) {
@@ -375,7 +469,7 @@ if (lock && lock.clientId === cursorId) {
 function finishCollaborativeLockGesture() {
 
     // Send all final drawing changes before releasing locks.
-    flushPendingDrawingChanges();
+    const sentDelta = flushPendingDrawingChanges();
 
     // Snapshot locks to release
     const idsToRelease = [...activeGestureLockIds];
@@ -384,27 +478,234 @@ function finishCollaborativeLockGesture() {
     const pendingToRelease = [...pendingLockGestureIds];
     pendingLockGestureIds.clear();
 
-    // Small delay (150ms) to ensure drawing delta database transaction on backend
-    // completes before the lock is removed from RoomLockService.
-    setTimeout(() => {
-        // Release locks already acquired for this gesture.
-        for (const elementId of idsToRelease) {
-            const lock = collaborativeLocks.get(elementId);
-            if (lock && lock.clientId === cursorId) {
-                releaseElementLock(elementId);
-            }
+    const releaseDelayMs = sentDelta ? 250 : 0;
+
+    const releaseNowOrLater = (elementId, isPending) => {
+        const existingDeferred = deferredReleaseTimers.get(elementId);
+        if (existingDeferred) {
+            clearTimeout(existingDeferred);
         }
 
-        // Handle requests that were initiated but not yet used.
-        for (const elementId of pendingToRelease) {
+        const executeRelease = () => {
+            deferredReleaseTimers.delete(elementId);
+
+            // Never release if another active gesture or pending operation claimed this lock.
+            if (
+                activeGestureLockIds.has(elementId) ||
+                pendingLockGestureIds.has(elementId) ||
+                (pendingHistoryOperation && pendingHistoryOperation.affectedIds.includes(elementId)) ||
+                (pendingDeleteOperation && pendingDeleteOperation.selectedIds.includes(elementId))
+            ) {
+                return;
+            }
+
             const lock = collaborativeLocks.get(elementId);
             if (lock && lock.clientId === cursorId) {
-                releaseElementLock(elementId);
-            } else if (pendingLockRequests.has(elementId)) {
+                releaseLockWithTracking(elementId);
+            } else if (isPending && pendingLockRequests.has(elementId)) {
                 releaseAfterGrant.add(elementId);
             }
+        };
+
+        if (releaseDelayMs === 0) {
+            executeRelease();
+        } else {
+            const timerId = setTimeout(executeRelease, releaseDelayMs);
+            deferredReleaseTimers.set(elementId, timerId);
         }
-    }, 150);
+    };
+
+    for (const elementId of idsToRelease) {
+        releaseNowOrLater(elementId, false);
+    }
+
+    for (const elementId of pendingToRelease) {
+        releaseNowOrLater(elementId, true);
+    }
+}
+
+// Executes a local state mutation while owning all required collaborative locks, then flushes & unlocks.
+function executeWithOwnedLocks(elementIds, executeFn) {
+    for (const elementId of elementIds) {
+        const resTimer = lockReservationTimers.get(elementId);
+        if (resTimer) {
+            clearTimeout(resTimer);
+            lockReservationTimers.delete(elementId);
+        }
+        const defTimer = deferredReleaseTimers.get(elementId);
+        if (defTimer) {
+            clearTimeout(defTimer);
+            deferredReleaseTimers.delete(elementId);
+        }
+        pendingLockGestureIds.delete(elementId);
+        activeGestureLockIds.add(elementId);
+    }
+
+    const result = executeFn();
+
+    // Flush drawing delta immediately and schedule lock release after DB transaction completes.
+    finishCollaborativeLockGesture();
+
+    return result;
+}
+
+// Releases any locks requested/acquired for an aborted pending operation and notifies the user.
+function releaseAbortedPendingLocks(elementIds, noticeMessage = null) {
+    for (const elementId of elementIds) {
+        if (pendingLockGestureIds.has(elementId)) {
+            const lock = collaborativeLocks.get(elementId);
+            if (lock && lock.clientId === cursorId) {
+                activeGestureLockIds.add(elementId);
+            }
+        }
+    }
+    finishCollaborativeLockGesture();
+
+    if (noticeMessage) {
+        showCollaborationNotice(noticeMessage);
+    }
+}
+
+// Aborts an in-flight Undo/Redo lock request without altering history stacks or canvas state.
+function abortPendingHistoryOperation(noticeMessage = null) {
+    if (!pendingHistoryOperation) {
+        return;
+    }
+
+    const op = pendingHistoryOperation;
+    pendingHistoryOperation = null;
+
+    if (op.timeoutId) {
+        clearTimeout(op.timeoutId);
+    }
+
+    releaseAbortedPendingLocks(op.affectedIds, noticeMessage);
+}
+
+// Aborts an in-flight Delete lock request without deleting elements or creating history entries.
+function abortPendingDeleteOperation(noticeMessage = null) {
+    if (!pendingDeleteOperation) {
+        return;
+    }
+
+    const op = pendingDeleteOperation;
+    pendingDeleteOperation = null;
+
+    if (op.timeoutId) {
+        clearTimeout(op.timeoutId);
+    }
+
+    releaseAbortedPendingLocks(op.selectedIds, noticeMessage);
+}
+
+// Checks whether any element in elementIds is already locked by another collaborator or denied.
+function findLockConflictMessage(elementIds, actionLabel) {
+    for (const elementId of elementIds) {
+        const lock = collaborativeLocks.get(elementId);
+        if (lock && lock.clientId !== cursorId) {
+            return `Cannot ${actionLabel}: ${lock.username || 'another collaborator'} is currently editing an affected element.`;
+        }
+        if (deniedLockRequests.has(elementId)) {
+            return `Cannot ${actionLabel}: another collaborator currently owns an affected element.`;
+        }
+    }
+    return null;
+}
+
+// Lock-aware wrapper around Undo and Redo for collaborative rooms.
+function handleCollaborativeHistoryAction(action, executeLocalHistory) {
+    if (isEditingText()) {
+        return false;
+    }
+
+    const state = getState();
+    const targetSnapshot = action === 'undo' ? peekUndoSnapshot() : peekRedoSnapshot();
+    if (!targetSnapshot) {
+        return false;
+    }
+
+    const affectedIds = getAffectedElementIds(state.elements, targetSnapshot);
+
+    // Single-user mode or pure layer-order changes execute immediately.
+    if (!isCollaborationConnected() || affectedIds.length === 0) {
+        return executeLocalHistory();
+    }
+
+    if (pendingHistoryOperation || pendingDeleteOperation) {
+        console.warn(`[History] ${action} ignored while a previous lock request is pending.`);
+        return false;
+    }
+
+    const conflictMessage = findLockConflictMessage(affectedIds, action === 'undo' ? 'undo' : 'redo');
+    if (conflictMessage) {
+        showCollaborationNotice(conflictMessage);
+        console.warn(`[History] ${action} blocked:`, conflictMessage);
+        return false;
+    }
+
+    if (ensureCollaborativeLocks(affectedIds)) {
+        return executeWithOwnedLocks(affectedIds, executeLocalHistory);
+    }
+
+    pendingHistoryOperation = {
+        action,
+        affectedIds,
+        executeLocalHistory,
+        timeoutId: setTimeout(() => {
+            if (pendingHistoryOperation) {
+                console.warn(`[History] Timed out waiting for locks before ${action}`);
+                abortPendingHistoryOperation(`Cannot ${action}: timed out waiting for collaborative lock.`);
+            }
+        }, 5000)
+    };
+
+    return true;
+}
+
+// Lock-aware wrapper around element deletion for collaborative rooms.
+function handleCollaborativeDeleteAction(selectedIds, executeLocalDelete) {
+    if (isEditingText()) {
+        return false;
+    }
+
+    const uniqueIds = [...new Set(selectedIds.filter(Boolean))];
+    if (uniqueIds.length === 0) {
+        return false;
+    }
+
+    // Single-user mode deletes immediately without lock requests.
+    if (!isCollaborationConnected()) {
+        return executeLocalDelete(uniqueIds);
+    }
+
+    if (pendingDeleteOperation || pendingHistoryOperation) {
+        console.warn("[Delete] Delete ignored while a previous lock request is pending.");
+        return false;
+    }
+
+    const conflictMessage = findLockConflictMessage(uniqueIds, 'delete');
+    if (conflictMessage) {
+        showCollaborationNotice(conflictMessage);
+        console.warn("[Delete] Blocked due to lock conflict:", conflictMessage);
+        return false;
+    }
+
+    if (ensureCollaborativeLocks(uniqueIds)) {
+        return executeWithOwnedLocks(uniqueIds, () => executeLocalDelete(uniqueIds));
+    }
+
+    pendingDeleteOperation = {
+        selectedIds: uniqueIds,
+        executeLocalDelete,
+        timeoutId: setTimeout(() => {
+            if (pendingDeleteOperation) {
+                console.warn("[Delete] Timed out waiting for collaborative locks");
+                abortPendingDeleteOperation("Cannot delete: timed out waiting for collaborative lock.");
+            }
+        }, 5000)
+    };
+
+    return true;
 }
 // Handles pointerdown: starts drawing, moving elements, marquee box selection, or canvas panning.
 function handlePointerDown(event) {
@@ -421,8 +722,14 @@ function handlePointerDown(event) {
     return;
   }
 
-  // Cancel any lingering pending text edit lock request if pointerdown begins elsewhere.
+  // Cancel any lingering pending text edit, history, or delete lock request if pointerdown begins elsewhere.
   pendingTextEditElementId = null;
+  if (pendingHistoryOperation) {
+    abortPendingHistoryOperation();
+  }
+  if (pendingDeleteOperation) {
+    abortPendingDeleteOperation();
+  }
 
   // Failsafe: force cleanup of any previous interaction state so interactions never stick
   if (isResizing) {
@@ -592,6 +899,9 @@ function handlePointerDown(event) {
       // Check if this click also hits one of this element's 8 transform handles!
       const handleHitOnElement = hitTestTransformHandles(scenePos.x, scenePos.y, hitElement, state.viewport.zoom);
       if (handleHitOnElement && !event.shiftKey) {
+        if (!ensureCollaborativeLocks([hitElement.id])) {
+          return;
+        }
         isResizing = true;
         activeResizeHandle = handleHitOnElement.handle;
         resizingElementId = hitElement.id;
@@ -862,11 +1172,6 @@ function handlePointerMove(event) {
 
     if (!hasSentEditingStart) {
 
-        console.log(
-            "[Editing Debug] Sending editing start:",
-            Object.keys(dragInitialPositions)
-        );
-
         sendSelectionUpdate(
             currentUserName,
             cursorId,
@@ -1038,7 +1343,7 @@ function handlePointerUp(event) {
   // 0a. Finalize Bend-Point Dragging
   if (isDraggingBendPoint) {
     if (gestureHasMoved && beforeGestureSnapshot) {
-      pushUndoSnapshot(beforeGestureSnapshot);
+      pushUndoSnapshot(beforeGestureSnapshot, getState());
     }
 
     // Release the collaborative lock acquired for bend-point editing.
@@ -1058,7 +1363,7 @@ function handlePointerUp(event) {
   // 0. Finalize Endpoint Dragging
   if (isDraggingEndpoint) {
     if (gestureHasMoved && beforeGestureSnapshot) {
-      pushUndoSnapshot(beforeGestureSnapshot);
+      pushUndoSnapshot(beforeGestureSnapshot, getState());
     }
 
     // Release the collaborative lock acquired for endpoint editing.
@@ -1086,7 +1391,7 @@ function handlePointerUp(event) {
     }
 
     if (gestureHasMoved && beforeGestureSnapshot) {
-      pushUndoSnapshot(beforeGestureSnapshot);
+      pushUndoSnapshot(beforeGestureSnapshot, getState());
     }
     beforeGestureSnapshot = null;
     gestureHasMoved = false;
@@ -1104,7 +1409,6 @@ function handlePointerUp(event) {
     return;
   }
 
-  // 2. Finalize Dragging Elements
   // 2. Finalize Dragging Elements
 if (isDraggingElements) {
     clearSnapGuides();
@@ -1125,7 +1429,7 @@ if (isDraggingElements) {
     hasSentEditingStart = false;
 
     if (gestureHasMoved && beforeGestureSnapshot) {
-        pushUndoSnapshot(beforeGestureSnapshot);
+        pushUndoSnapshot(beforeGestureSnapshot, getState());
     }
 
     beforeGestureSnapshot = null;
@@ -1155,10 +1459,11 @@ if (isDraggingElements) {
   if (currentDraft.type === 'freedraw') {
     const finalizedStroke = normalizeFreehandElement(currentDraft);
     if (finalizedStroke.points && finalizedStroke.points.length > 0) {
-      addElement(finalizedStroke);
+      const beforeSnap = createSnapshot(getState());
+      addElement(finalizedStroke, true);
       setSelectedElementIds([finalizedStroke.id]);
+      pushUndoSnapshot(beforeSnap, getState());
     }
-
     currentDraft = null;
     clearDraftElement();
     onShapeCommitted();
@@ -1176,8 +1481,10 @@ if (isDraggingElements) {
 
   const size = Math.hypot(finalizedElement.width, finalizedElement.height);
   if (size > 4) {
-    addElement(finalizedElement);
+    const beforeSnap = createSnapshot(getState());
+    addElement(finalizedElement, true);
     setSelectedElementIds([finalizedElement.id]);
+    pushUndoSnapshot(beforeSnap, getState());
   }
 
   currentDraft = null;
@@ -1232,6 +1539,9 @@ function handleDoubleClick(event) {
             "[Lock] Another collaborator owns this element:",
             hitElement.id
         );
+        showCollaborationNotice(
+            `Cannot edit: ${currentLock.username || 'another collaborator'} is currently editing this element.`
+        );
         pendingTextEditElementId = null;
         return;
     }
@@ -1270,27 +1580,16 @@ function handleDoubleClick(event) {
         return;
     }
 
-    // If this client already owns the lock, open the editor immediately.
-    if (currentLock && currentLock.clientId === cursorId) {
+    // Remember which element we want to edit while verifying/waiting for backend lock approval.
+    pendingTextEditElementId = hitElement.id;
+    releaseAfterGrant.delete(hitElement.id);
+
+    // Always route through ensureCollaborativeLocks so releasingLocks and deferredReleaseTimers are respected.
+    if (ensureCollaborativeLocks([hitElement.id])) {
         pendingTextEditElementId = null;
-        const timerId = lockReservationTimers.get(hitElement.id);
-        if (timerId) {
-            clearTimeout(timerId);
-            lockReservationTimers.delete(hitElement.id);
-        }
         launchEditor(hitElement);
         return;
     }
-
-    // Remember which element we want to edit while waiting for backend lock approval.
-    pendingTextEditElementId = hitElement.id;
-
-    // Request ownership from backend.
-    ensureCollaborativeLocks([hitElement.id]);
-    console.log(
-        "[Lock] Waiting for permission to edit:",
-        hitElement.id
-    );
 }
 
 // Handles context menu (right-click): selects clicked element and displays layer/object action menu.
@@ -1479,6 +1778,10 @@ async function initializeApp() {
   // Register global hotkeys (1-8, V, R, D, O, A, L, P, T, E, H, Q, Ctrl++, Ctrl+-, Ctrl+0, Ctrl+[, Ctrl+], Ctrl+S, Ctrl+O, Ctrl+Shift+E).
   initKeyboardShortcuts();
 
+  // Route Undo/Redo and Delete through collaborative lock verification when connected.
+  registerHistoryActionHandler(handleCollaborativeHistoryAction);
+  registerDeleteActionHandler(handleCollaborativeDeleteAction);
+
   // Attach window resize listener.
   window.addEventListener('resize', resizeCanvases);
 
@@ -1520,20 +1823,6 @@ async function initializeApp() {
 let previousSelectedElementIds = JSON.stringify(
     Object.keys(getState().selectedElementIds).sort()
 );
-
-  const roomId = new URLSearchParams(window.location.search)
-    .get("room") || "demo-room";
-
-     currentUserName = localStorage.getItem("exacollab-user-name");
-
-if (!currentUserName) {
-    currentUserName = prompt("Enter your display name:")?.trim() || "Guest";
-
-    localStorage.setItem("exacollab-user-name", currentUserName);
-
-
-    
-}
 
 
 
@@ -1631,15 +1920,31 @@ const remoteCursors = new Map();
 
 // Remember deletion versions to support restoring elements through Undo.
 const knownDeletionVersions = new Map();
-// Connect to the drawing room.
-connectDrawingRoom(
 
-    roomId,
+function resetCollaborationPresenceUI() {
+    const countElement = document.getElementById("collaborators-count");
+    const avatarList = document.getElementById("collaborators-list");
+    const panelList = document.getElementById("collaborators-panel-list");
+    if (countElement) countElement.textContent = "0 online";
+    if (avatarList) avatarList.replaceChildren();
+    if (panelList) panelList.replaceChildren();
+}
+
+// Connect to an authorized drawing room using short-lived server-issued credentials.
+async function connectAuthorizedRoom(targetRoomId) {
+    await disconnectDrawingRoom().catch(() => {});
+    collaborativeLocks.clear();
+    remoteCursors.forEach(el => el.remove());
+    remoteCursors.clear();
+    remoteSelections.clear();
+    knownDeletionVersions.clear();
+    resetCollaborationPresenceUI();
+
+    connectDrawingRoom(
+        targetRoomId,
 
     // 1. Handles received drawing updates.
     (message) => {
-
-        console.log("[Collaboration] Received drawing update:", message);
 
         if (!Array.isArray(message.elements)) {
             return;
@@ -1813,8 +2118,6 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
 
     if (!message) return;
 
-    console.log("[Collaboration] Received drawing delta:", message);
-
     const state = getState();
 
     isApplyingRemoteUpdate = true;
@@ -1900,18 +2203,6 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
         return;
     }
 
-    console.log("[Remote Selection Debug]", {
-    sender: message.sender,
-    selectedIds: message.selectedElementIds,
-    count: message.selectedElementIds?.length
-});
-
-console.log("[Editing Debug] Received:", {
-    sender: message.sender,
-    selectedIds: message.selectedElementIds,
-    editingIds: message.editingElementIds
-});
-
     // Get this collaborator's previous state.
     const previousSelection = remoteSelections.get(message.sessionId);
 
@@ -1941,8 +2232,6 @@ console.log("[Editing Debug] Received:", {
         return;
     }
 
-    console.log("[Collaboration] Lock event:", message);
-
     if (message.action === "LOCKED") {
 
         collaborativeLocks.set(message.elementId, {
@@ -1955,16 +2244,22 @@ console.log("[Editing Debug] Received:", {
 
             pendingLockRequests.delete(message.elementId);
             deniedLockRequests.delete(message.elementId);
+            releasingLocks.delete(message.elementId);
 
-            // If gesture ended before lock grant arrived, release it immediately.
+            // If gesture ended before lock grant arrived, release it immediately (unless claimed by pending op).
             if (releaseAfterGrant.has(message.elementId)) {
                 releaseAfterGrant.delete(message.elementId);
-                if (pendingTextEditElementId === message.elementId) {
-                    pendingTextEditElementId = null;
+                const neededForPendingOp =
+                    pendingTextEditElementId === message.elementId ||
+                    (pendingHistoryOperation &&
+                     pendingHistoryOperation.affectedIds.includes(message.elementId)) ||
+                    (pendingDeleteOperation &&
+                     pendingDeleteOperation.selectedIds.includes(message.elementId));
+                if (!neededForPendingOp) {
+                    releaseLockWithTracking(message.elementId);
+                    notify();
+                    return;
                 }
-                releaseElementLock(message.elementId);
-                notify();
-                return;
             }
 
             // Clear any previous reservation timer.
@@ -1981,15 +2276,58 @@ console.log("[Editing Debug] Received:", {
                 // and has not started an editing gesture.
                 if (
                     currentLock?.clientId === cursorId &&
-                    !activeGestureLockIds.has(message.elementId)
+                    !activeGestureLockIds.has(message.elementId) &&
+                    pendingTextEditElementId !== message.elementId &&
+                    !(pendingHistoryOperation && pendingHistoryOperation.affectedIds.includes(message.elementId)) &&
+                    !(pendingDeleteOperation && pendingDeleteOperation.selectedIds.includes(message.elementId))
                 ) {
-                    releaseElementLock(message.elementId);
+                    releaseLockWithTracking(message.elementId);
                 }
 
                 lockReservationTimers.delete(message.elementId);
             }, 15000);
 
             lockReservationTimers.set(message.elementId, timerId);
+
+            // Execute pending Undo/Redo once all affected element locks are owned.
+            if (
+                pendingHistoryOperation &&
+                pendingHistoryOperation.affectedIds.includes(message.elementId)
+            ) {
+                const allReady = pendingHistoryOperation.affectedIds.every(id => {
+                    const l = collaborativeLocks.get(id);
+                    return l && l.clientId === cursorId && !releasingLocks.has(id);
+                });
+
+                if (allReady) {
+                    const op = pendingHistoryOperation;
+                    pendingHistoryOperation = null;
+                    if (op.timeoutId) {
+                        clearTimeout(op.timeoutId);
+                    }
+                    executeWithOwnedLocks(op.affectedIds, op.executeLocalHistory);
+                }
+            }
+
+            // Execute pending Delete once all selected element locks are owned.
+            if (
+                pendingDeleteOperation &&
+                pendingDeleteOperation.selectedIds.includes(message.elementId)
+            ) {
+                const allReady = pendingDeleteOperation.selectedIds.every(id => {
+                    const l = collaborativeLocks.get(id);
+                    return l && l.clientId === cursorId && !releasingLocks.has(id);
+                });
+
+                if (allReady) {
+                    const op = pendingDeleteOperation;
+                    pendingDeleteOperation = null;
+                    if (op.timeoutId) {
+                        clearTimeout(op.timeoutId);
+                    }
+                    executeWithOwnedLocks(op.selectedIds, () => op.executeLocalDelete(op.selectedIds));
+                }
+            }
 
             // Open the text editor once this browser receives the lock.
             if (pendingTextEditElementId === message.elementId) {
@@ -2041,6 +2379,23 @@ console.log("[Editing Debug] Received:", {
                 console.warn("[Lock] Another collaborator acquired the lock before us:", message.elementId);
                 pendingTextEditElementId = null;
             }
+            if (
+                pendingHistoryOperation &&
+                pendingHistoryOperation.affectedIds.includes(message.elementId)
+            ) {
+                const actionLabel = pendingHistoryOperation.action === 'undo' ? 'undo' : 'redo';
+                abortPendingHistoryOperation(
+                    `Cannot ${actionLabel}: ${message.username || 'another collaborator'} is currently editing an affected element.`
+                );
+            }
+            if (
+                pendingDeleteOperation &&
+                pendingDeleteOperation.selectedIds.includes(message.elementId)
+            ) {
+                abortPendingDeleteOperation(
+                    `Cannot delete: ${message.username || 'another collaborator'} is currently editing an affected element.`
+                );
+            }
         }
 
     } else if (message.action === "UNLOCKED") {
@@ -2049,6 +2404,31 @@ console.log("[Editing Debug] Received:", {
         pendingLockRequests.delete(message.elementId);
         deniedLockRequests.delete(message.elementId);
         releaseAfterGrant.delete(message.elementId);
+
+        const resTimer = lockReservationTimers.get(message.elementId);
+        if (resTimer) {
+            clearTimeout(resTimer);
+            lockReservationTimers.delete(message.elementId);
+        }
+
+        const wasReleasing = releasingLocks.delete(message.elementId);
+        if (wasReleasing) {
+            if (pendingTextEditElementId === message.elementId) {
+                ensureCollaborativeLocks([message.elementId]);
+            }
+            if (
+                pendingHistoryOperation &&
+                pendingHistoryOperation.affectedIds.includes(message.elementId)
+            ) {
+                ensureCollaborativeLocks([message.elementId]);
+            }
+            if (
+                pendingDeleteOperation &&
+                pendingDeleteOperation.selectedIds.includes(message.elementId)
+            ) {
+                ensureCollaborativeLocks([message.elementId]);
+            }
+        }
 
     } else if (message.action === "DENIED") {
 
@@ -2063,7 +2443,29 @@ console.log("[Editing Debug] Received:", {
                     "[Lock] Lock request denied for element:",
                     message.elementId
                 );
+                showCollaborationNotice(
+                    "Cannot edit: another collaborator currently owns this element."
+                );
                 pendingTextEditElementId = null;
+            }
+
+            if (
+                pendingHistoryOperation &&
+                pendingHistoryOperation.affectedIds.includes(message.elementId)
+            ) {
+                const actionLabel = pendingHistoryOperation.action === 'undo' ? 'undo' : 'redo';
+                abortPendingHistoryOperation(
+                    `Cannot ${actionLabel}: another collaborator currently owns an affected element.`
+                );
+            }
+
+            if (
+                pendingDeleteOperation &&
+                pendingDeleteOperation.selectedIds.includes(message.elementId)
+            ) {
+                abortPendingDeleteOperation(
+                    "Cannot delete: another collaborator currently owns an affected element."
+                );
             }
 
             console.warn(
@@ -2074,8 +2476,30 @@ console.log("[Editing Debug] Received:", {
     }
 
     notify();
+},
+(sessionInfo) => {
+    if (sessionInfo?.clientId) {
+        cursorId = sessionInfo.clientId;
+    }
+    if (sessionInfo?.username) {
+        currentUserName = sessionInfo.username;
+    }
+},
+(authErr) => {
+    collaborativeLocks.clear();
+    remoteCursors.forEach(el => el.remove());
+    remoteCursors.clear();
+    remoteSelections.clear();
+    resetCollaborationPresenceUI();
+    showCollaborationNotice(authErr?.message || "Room authorization failed.");
+    if (authErr?.status === 401) {
+        showAuthModal(authErr?.message || "Please sign in again.");
+    } else {
+        handleRoomAccessRevoked(authErr?.message || "You no longer have access to this room.");
+    }
 }
 );
+}
 
 
 
@@ -2153,19 +2577,21 @@ if (!elementsChanged) {
 
         const previous = previousMap.get(element.id);
 
-        // Ensure Undo/Redo never sends an older element version.
-      if (
-          previous &&
-          JSON.stringify(previous) !== JSON.stringify(element) &&
-          Number(element.version || 0) <= Number(previous.version || 0)
-      ) {
-          element.version = Number(previous.version || 0) + 1;
-      }
-
         const lastDeletionVersion =
             knownDeletionVersions.get(element.id) || 0;
 
-        // Handle an element restored through Undo.
+        // Ensure Undo/Redo never sends an older element version than either previous or known deletion.
+        if (previous && JSON.stringify(previous) !== JSON.stringify(element)) {
+            const minVersion = Math.max(
+                Number(previous.version || 0),
+                lastDeletionVersion
+            ) + 1;
+            if (Number(element.version || 0) < minVersion) {
+                element.version = minVersion;
+            }
+        }
+
+        // Handle an element restored through Undo/Redo after deletion.
         if (
             !previous &&
             lastDeletionVersion >= Number(element.version || 0)
@@ -2236,11 +2662,6 @@ if (!elementsChanged) {
 
         if (upserts.length > 0 || Object.keys(deletions).length > 0) {
 
-            console.log("[Collaboration] Sending drawing delta:", {
-                upserts,
-                deletions
-            });
-
             sendDrawingDelta(
                 currentUserName,
                 upserts,
@@ -2250,6 +2671,29 @@ if (!elementsChanged) {
 
     }, 100);
 
+});
+
+initCollaborationAccess({
+    onUserChanged: (user) => {
+        if (user?.username) {
+            currentUserName = user.username;
+        }
+    },
+    onConnectRoom: async (authorizedRoomId, user) => {
+        if (user?.username) {
+            currentUserName = user.username;
+        }
+        await connectAuthorizedRoom(authorizedRoomId);
+    },
+    onDisconnectRoom: async () => {
+        await disconnectDrawingRoom().catch(() => {});
+        collaborativeLocks.clear();
+        remoteCursors.forEach(el => el.remove());
+        remoteCursors.clear();
+        remoteSelections.clear();
+        resetCollaborationPresenceUI();
+        currentUserName = "Guest";
+    }
 });
 
 // Close initializeApp().

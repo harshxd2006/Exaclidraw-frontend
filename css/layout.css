@@ -22,26 +22,29 @@
   pointer-events: auto;
 }
 
-/* Top bar (App menu, file name, library, share button) */
+/* Unified topbar grid: Room controls (left), Drawing toolbar (center), User/View/Export (right) */
 .topbar-container {
   top: 12px;
   left: 12px;
   right: 12px;
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  z-index: 300; /* Must be above properties panel, toolbar, and all floating panels */
+  gap: 12px;
+  z-index: 300; /* Must be above properties panel and floating panels */
 }
 
-/* Center floating toolbar (Tool selection pills) */
+/* Center toolbar pill sits in its dedicated grid track without overlapping topbar controls */
 .toolbar-container {
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
+  position: relative;
+  grid-column: 2;
+  justify-self: center;
   display: flex;
   align-items: center;
   gap: 4px;
+  max-width: 100%;
   z-index: 20;
+  pointer-events: auto;
 }
 
 /* Left properties panel — hidden until an element is selected */
@@ -52,6 +55,47 @@
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.18s ease, transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (max-width: 1200px) {
+  .topbar-container {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    row-gap: 8px;
+    column-gap: 10px;
+  }
+
+  .toolbar-container {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: center;
+    overflow-x: auto;
+  }
+
+  .properties-panel-container {
+    top: 118px;
+  }
+}
+
+@media (max-width: 768px) {
+  .topbar-container {
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto auto;
+    row-gap: 6px;
+  }
+
+  .toolbar-container {
+    grid-column: 1;
+    grid-row: 3;
+    justify-self: center;
+  }
+
+  .properties-panel-container {
+    top: 152px;
+  }
 }
 
 /* Bottom-left zoom controls (+, -, 100%) */

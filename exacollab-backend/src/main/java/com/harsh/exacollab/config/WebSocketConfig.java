@@ -1,27 +1,65 @@
 package com.harsh.exacollab.config;
 
+import com.harsh.exacollab.security.StompSecurityChannelInterceptor;
+import com.harsh.exacollab.security.WsAuthHandshakeInterceptor;
+import com.harsh.exacollab.security.WsPrincipalHandshakeHandler;
+import com.harsh.exacollab.security.WsTransportSessionTracker;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.messaging.simp.config.ChannelRegistration;
 import org.springframework.messaging.simp.config.MessageBrokerRegistry;
 import org.springframework.web.socket.config.annotation.EnableWebSocketMessageBroker;
 import org.springframework.web.socket.config.annotation.StompEndpointRegistry;
 import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerConfigurer;
+import org.springframework.web.socket.config.annotation.WebSocketTransportRegistration;
 
 @Configuration
 @EnableWebSocketMessageBroker
 public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
+    private final CorsConfig corsConfig;
+    private final WsAuthHandshakeInterceptor wsAuthHandshakeInterceptor;
+    private final WsPrincipalHandshakeHandler wsPrincipalHandshakeHandler;
+    private final StompSecurityChannelInterceptor stompSecurityChannelInterceptor;
+    private final WsTransportSessionTracker wsTransportSessionTracker;
+
+    public WebSocketConfig(
+            CorsConfig corsConfig,
+            WsAuthHandshakeInterceptor wsAuthHandshakeInterceptor,
+            WsPrincipalHandshakeHandler wsPrincipalHandshakeHandler,
+            StompSecurityChannelInterceptor stompSecurityChannelInterceptor,
+            WsTransportSessionTracker wsTransportSessionTracker) {
+        this.corsConfig = corsConfig;
+        this.wsAuthHandshakeInterceptor = wsAuthHandshakeInterceptor;
+        this.wsPrincipalHandshakeHandler = wsPrincipalHandshakeHandler;
+        this.stompSecurityChannelInterceptor = stompSecurityChannelInterceptor;
+        this.wsTransportSessionTracker = wsTransportSessionTracker;
+    }
+
     @Override
     public void registerStompEndpoints(StompEndpointRegistry registry) {
-
+        String[] origins = corsConfig.getAllowedOrigins().toArray(new String[0]);
         registry.addEndpoint("/ws")
-                .setAllowedOrigins("http://localhost:3000");
+                .setHandshakeHandler(wsPrincipalHandshakeHandler)
+                .addInterceptors(wsAuthHandshakeInterceptor)
+                .setAllowedOrigins(origins);
     }
 
     @Override
     public void configureMessageBroker(MessageBrokerRegistry registry) {
-
         registry.enableSimpleBroker("/topic");
-
         registry.setApplicationDestinationPrefixes("/app");
+    }
+
+    @Override
+    public void configureClientInboundChannel(ChannelRegistration registration) {
+        registration.interceptors(stompSecurityChannelInterceptor);
+    }
+
+    @Override
+    public void configureWebSocketTransport(WebSocketTransportRegistration registry) {
+        registry.addDecoratorFactory(wsTransportSessionTracker);
+        registry.setMessageSizeLimit(512 * 1024);
+        registry.setSendBufferSizeLimit(2 * 1024 * 1024);
+        registry.setSendTimeLimit(20_000);
     }
 }

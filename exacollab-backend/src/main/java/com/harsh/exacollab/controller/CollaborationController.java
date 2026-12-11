@@ -1,227 +1,290 @@
 package com.harsh.exacollab.controller;
 
 import com.harsh.exacollab.dto.CollaborationMessage;
-import com.harsh.exacollab.dto.DrawingSyncMessage;
-
-
-import com.harsh.exacollab.entity.RoomState;
 import com.harsh.exacollab.dto.CursorMessage;
-import com.harsh.exacollab.dto.SelectionMessage;
-import com.harsh.exacollab.service.RoomLockService;
-
-import org.springframework.messaging.simp.annotation.SubscribeMapping;
-import java.util.List;
-import com.harsh.exacollab.service.RoomStateService;
 import com.harsh.exacollab.dto.DrawingDeltaMessage;
-
+import com.harsh.exacollab.dto.DrawingSyncMessage;
 import com.harsh.exacollab.dto.ElementLockMessage;
-import java.util.Map;
-
+import com.harsh.exacollab.dto.SelectionMessage;
+import com.harsh.exacollab.entity.RoomMember;
+import com.harsh.exacollab.entity.RoomState;
+import com.harsh.exacollab.security.AuthenticatedUserPrincipal;
+import com.harsh.exacollab.security.SecurityUtils;
+import com.harsh.exacollab.security.WsSessionRegistry;
+import com.harsh.exacollab.service.RoomAuthorizationService;
+import com.harsh.exacollab.service.RoomLockService;
 import com.harsh.exacollab.service.RoomPresenceService;
-import org.springframework.messaging.handler.annotation.Header;
-import org.springframework.messaging.handler.annotation.Payload;
-
-import org.springframework.messaging.simp.SimpMessagingTemplate;
+import com.harsh.exacollab.service.RoomStateService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.messaging.handler.annotation.DestinationVariable;
+import org.springframework.messaging.handler.annotation.Header;
+import org.springframework.messaging.handler.annotation.MessageExceptionHandler;
 import org.springframework.messaging.handler.annotation.MessageMapping;
+import org.springframework.messaging.handler.annotation.Payload;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.messaging.simp.annotation.SubscribeMapping;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Controller;
+
+import java.security.Principal;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Pattern;
 
 @Controller
 public class CollaborationController {
 
+    private static final Logger log = LoggerFactory.getLogger(CollaborationController.class);
+    private static final Pattern ELEMENT_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]{1,120}$");
+
     private final SimpMessagingTemplate messagingTemplate;
-
     private final RoomStateService roomStateService;
-
     private final RoomPresenceService roomPresenceService;
-
     private final RoomLockService roomLockService;
+    private final RoomAuthorizationService roomAuthorizationService;
+    private final WsSessionRegistry wsSessionRegistry;
 
-   public CollaborationController(
-        SimpMessagingTemplate messagingTemplate,
-        RoomStateService roomStateService,
-        RoomPresenceService roomPresenceService,
-        RoomLockService roomLockService) {
+    public CollaborationController(
+            SimpMessagingTemplate messagingTemplate,
+            RoomStateService roomStateService,
+            RoomPresenceService roomPresenceService,
+            RoomLockService roomLockService,
+            RoomAuthorizationService roomAuthorizationService,
+            WsSessionRegistry wsSessionRegistry) {
+        this.messagingTemplate = messagingTemplate;
+        this.roomStateService = roomStateService;
+        this.roomPresenceService = roomPresenceService;
+        this.roomLockService = roomLockService;
+        this.roomAuthorizationService = roomAuthorizationService;
+        this.wsSessionRegistry = wsSessionRegistry;
+    }
 
-    this.messagingTemplate = messagingTemplate;
-    this.roomStateService = roomStateService;
-    this.roomPresenceService = roomPresenceService;
-    this.roomLockService = roomLockService;
-}
-
-    @MessageMapping("/rooms/{roomId}/message")  // This specifies which incoming STOMP messages should be handled by our method.
+    @MessageMapping("/rooms/{roomId}/message")
     public void sendMessage(
             @DestinationVariable String roomId,
-            CollaborationMessage message) {
+            @Header("simpSessionId") String sessionId,
+            Principal principal,
+            @Payload CollaborationMessage message) {
 
-        messagingTemplate.convertAndSend(
-                "/topic/rooms/" + roomId,
+        WsSessionRegistry.SessionInfo session = requireAuthorizedSession(roomId, sessionId, principal, false);
+        if (message == null || message.getContent() == null || message.getContent().isBlank()) {
+            return;
+        }
+        String content = message.getContent().trim();
+        if (content.length() > 2000) {
+            throw new IllegalArgumentException("Message too long");
+        }
+
+        CollaborationMessage outgoing = new CollaborationMessage();
+        outgoing.setSender(session.getUsername());
+        outgoing.setContent(content);
+
+        messagingTemplate.convertAndSend("/topic/rooms/" + roomId, outgoing);
+    }
+
+    @MessageMapping("/rooms/{roomId}/drawing-delta")
+    public void syncDrawingDelta(
+            @DestinationVariable String roomId,
+            @Header("simpSessionId") String sessionId,
+            Principal principal,
+            @Payload DrawingDeltaMessage message) {
+
+        WsSessionRegistry.SessionInfo session = requireAuthorizedSession(roomId, sessionId, principal, true);
+        if (message == null) {
+            return;
+        }
+
+        // Always enforce verified server-side username rather than client-supplied sender.
+        message.setSender(session.getUsername());
+
+        DrawingDeltaMessage acceptedMessage = roomStateService.mergeRoomDelta(
+                roomId,
+                sessionId,
+                session.getUsername(),
                 message
         );
+
+        boolean hasUpdates = (acceptedMessage.getUpsertedElements() != null && !acceptedMessage.getUpsertedElements().isEmpty())
+                || (acceptedMessage.getDeletedElementVersions() != null && !acceptedMessage.getDeletedElementVersions().isEmpty());
+
+        if (hasUpdates) {
+            messagingTemplate.convertAndSend("/topic/rooms/" + roomId + "/drawing-delta", acceptedMessage);
+        }
     }
-
-    
-        
-
-@MessageMapping("/rooms/{roomId}/drawing-delta")
-public void syncDrawingDelta(
-        @DestinationVariable String roomId,
-        @Header("simpSessionId") String sessionId,
-        @Payload DrawingDeltaMessage message) {
-
-    // Merge changes and reject outdated updates.
-    DrawingDeltaMessage acceptedMessage =
-        roomStateService.mergeRoomDelta(roomId, sessionId, message);
-
-    // Broadcast only the changes accepted by the backend.
-    messagingTemplate.convertAndSend(
-            "/topic/rooms/" + roomId + "/drawing-delta",
-            acceptedMessage
-    );
-}
 
     @MessageMapping("/rooms/{roomId}/cursor")
-public void syncCursor(
-        @DestinationVariable String roomId,
-        @Header("simpSessionId") String sessionId,
-        CursorMessage cursorMessage) {
+    public void syncCursor(
+            @DestinationVariable String roomId,
+            @Header("simpSessionId") String sessionId,
+            Principal principal,
+            @Payload CursorMessage cursorMessage) {
 
-    // Use the actual WebSocket session as the cursor ID.
-        cursorMessage.setSessionId(sessionId);
+        WsSessionRegistry.SessionInfo session = requireAuthorizedSession(roomId, sessionId, principal, false);
+        if (cursorMessage == null || !Double.isFinite(cursorMessage.getX()) || !Double.isFinite(cursorMessage.getY())) {
+            return;
+        }
 
-    messagingTemplate.convertAndSend(
-            "/topic/rooms/" + roomId + "/cursor",
-            cursorMessage
-    );
+        cursorMessage.setSender(session.getUsername());
+        cursorMessage.setCursorId(session.getClientId());
+        cursorMessage.setSessionId(session.getClientId());
 
-    
-}
-
-// Receive and broadcast collaborator selection updates.
-@MessageMapping("/rooms/{roomId}/selection")
-public void syncSelection(
-        @DestinationVariable String roomId,
-        @Header("simpSessionId") String sessionId,
-        @Payload SelectionMessage message) {
-
-    // Attach the actual WebSocket session ID.
-    message.setSessionId(sessionId);
-
-    // Broadcast selection information to everyone in the room.
-    messagingTemplate.convertAndSend(
-            "/topic/rooms/" + roomId + "/selection",
-            message
-    );
-}
-
-// Handles requests to lock an element.
-@MessageMapping("/rooms/{roomId}/lock")
-public void requestElementLock(
-        @DestinationVariable String roomId,
-        @Header("simpSessionId") String sessionId,
-        @Payload ElementLockMessage message) {
-
-    if (message == null || message.getElementId() == null
-            || message.getElementId().isBlank()) {
-        return;
+        messagingTemplate.convertAndSend("/topic/rooms/" + roomId + "/cursor", cursorMessage);
     }
 
-    // Try to acquire the lock for this WebSocket session.
-    boolean acquired = roomLockService.tryAcquireLock(
-            roomId,
-            message.getElementId(),
-            sessionId,
-            message.getUsername(),
-            message.getClientId()
-    );
+    @MessageMapping("/rooms/{roomId}/selection")
+    public void syncSelection(
+            @DestinationVariable String roomId,
+            @Header("simpSessionId") String sessionId,
+            Principal principal,
+            @Payload SelectionMessage message) {
 
-    // Notify the room if another collaborator owns the lock.
-    if (!acquired) {
+        WsSessionRegistry.SessionInfo session = requireAuthorizedSession(roomId, sessionId, principal, false);
+        if (message == null) {
+            return;
+        }
 
-        messagingTemplate.convertAndSend(
-                "/topic/rooms/" + roomId + "/locks",
-                (Object)Map.of(
-                        "action", "DENIED",
-                        "elementId", message.getElementId(),
-                        "requesterSessionId", sessionId,
-                        "clientId", message.getClientId()
-                )
+        List<String> sanitizedSelected = sanitizeIdList(message.getSelectedElementIds());
+        List<String> sanitizedEditing = sanitizeIdList(message.getEditingElementIds());
+
+        SelectionMessage outgoing = new SelectionMessage();
+        outgoing.setSender(session.getUsername());
+        outgoing.setClientId(session.getClientId());
+        outgoing.setSessionId(session.getClientId());
+        outgoing.setSelectedElementIds(sanitizedSelected);
+        outgoing.setEditingElementIds(sanitizedEditing);
+
+        messagingTemplate.convertAndSend("/topic/rooms/" + roomId + "/selection", outgoing);
+    }
+
+    @MessageMapping("/rooms/{roomId}/lock")
+    public void requestElementLock(
+            @DestinationVariable String roomId,
+            @Header("simpSessionId") String sessionId,
+            Principal principal,
+            @Payload ElementLockMessage message) {
+
+        WsSessionRegistry.SessionInfo session = requireAuthorizedSession(roomId, sessionId, principal, true);
+        if (message == null || message.getElementId() == null
+                || !ELEMENT_ID_PATTERN.matcher(message.getElementId()).matches()) {
+            return;
+        }
+
+        boolean acquired = roomLockService.tryAcquireLock(
+                roomId,
+                message.getElementId(),
+                sessionId,
+                session.getUsername(),
+                session.getClientId()
         );
-    }
-}
 
-// Handles requests to unlock an element.
-@MessageMapping("/rooms/{roomId}/unlock")
-public void releaseElementLock(
-        @DestinationVariable String roomId,
-        @Header("simpSessionId") String sessionId,
-        @Payload ElementLockMessage message) {
-
-    if (message == null || message.getElementId() == null
-            || message.getElementId().isBlank()) {
-        return;
+        if (!acquired) {
+            messagingTemplate.convertAndSend(
+                    "/topic/rooms/" + roomId + "/locks",
+                    (Object) Map.of(
+                            "action", "DENIED",
+                            "elementId", message.getElementId(),
+                            "clientId", session.getClientId()
+                    )
+            );
+        }
     }
 
-    // Only the session that owns the lock can release it.
-    roomLockService.releaseLock(
-            roomId,
-            message.getElementId(),
-            sessionId
-    );
-}
+    @MessageMapping("/rooms/{roomId}/unlock")
+    public void releaseElementLock(
+            @DestinationVariable String roomId,
+            @Header("simpSessionId") String sessionId,
+            Principal principal,
+            @Payload ElementLockMessage message) {
 
+        requireAuthorizedSession(roomId, sessionId, principal, true);
+        if (message == null || message.getElementId() == null
+                || !ELEMENT_ID_PATTERN.matcher(message.getElementId()).matches()) {
+            return;
+        }
 
-
-
-
+        roomLockService.releaseLock(roomId, message.getElementId(), sessionId);
+    }
 
     @SubscribeMapping("/rooms/{roomId}/drawing")
     public DrawingSyncMessage getLatestDrawing(
-            @DestinationVariable String roomId) {
+            @DestinationVariable String roomId,
+            @Header("simpSessionId") String sessionId,
+            Principal principal) {
 
-        // Retrieve the saved room state from PostgreSQL.
+        requireMemberSession(roomId, sessionId, principal);
+
         var savedState = roomStateService.getRoomState(roomId);
-
         if (savedState.isPresent()) {
-
             RoomState roomState = savedState.get();
-
             DrawingSyncMessage message = new DrawingSyncMessage();
-
             message.setSender(roomState.getSender());
             message.setElements(roomState.getElements());
-
             return message;
         }
 
-        // Return an empty drawing if the room doesn't exist.
         DrawingSyncMessage emptyDrawing = new DrawingSyncMessage();
-
         emptyDrawing.setSender("server");
         emptyDrawing.setElements(List.of());
-
         return emptyDrawing;
     }
 
     @MessageMapping("/rooms/{roomId}/join")
     public void joinRoom(
-
-        
             @DestinationVariable String roomId,
             @Header("simpSessionId") String sessionId,
-            @Payload String username) {
+            Principal principal) {
 
-               
+        WsSessionRegistry.SessionInfo session = requireMemberSession(roomId, sessionId, principal);
+        wsSessionRegistry.authorizeRoom(sessionId, roomId);
+        roomPresenceService.addUser(roomId, sessionId, session.getUsername(), session.getClientId());
+    }
 
-        if (username == null || username.isBlank()) {
-            username = "Guest";
+    @MessageExceptionHandler({AccessDeniedException.class, IllegalArgumentException.class})
+    public void handleSecurityOrValidationException(Exception ex) {
+        log.warn("[WS] Rejected STOMP message: {}", ex.getMessage());
+    }
+
+    private WsSessionRegistry.SessionInfo requireMemberSession(
+            String roomId,
+            String sessionId,
+            Principal principal) {
+        AuthenticatedUserPrincipal user = SecurityUtils.requireUser(principal);
+        WsSessionRegistry.SessionInfo session = wsSessionRegistry.getSession(sessionId)
+                .filter(s -> s.getUserId().equals(user.userId()))
+                .orElseThrow(() -> new AccessDeniedException("Unregistered WebSocket session"));
+
+        roomAuthorizationService.requireMembership(roomId, session.getUserId());
+        return session;
+    }
+
+    private WsSessionRegistry.SessionInfo requireAuthorizedSession(
+            String roomId,
+            String sessionId,
+            Principal principal,
+            boolean requireEditRole) {
+        AuthenticatedUserPrincipal user = SecurityUtils.requireUser(principal);
+        WsSessionRegistry.SessionInfo session = wsSessionRegistry.getSession(sessionId)
+                .filter(s -> s.getUserId().equals(user.userId()))
+                .orElseThrow(() -> new AccessDeniedException("Unregistered WebSocket session"));
+
+        RoomMember membership = roomAuthorizationService.requireMembership(roomId, session.getUserId());
+        if (!wsSessionRegistry.isRoomAuthorized(sessionId, roomId)) {
+            throw new AccessDeniedException("Session is not authorized for this room");
         }
+        if (requireEditRole && !membership.getRole().canEdit()) {
+            throw new AccessDeniedException("Read-only room role cannot modify drawing");
+        }
+        return session;
+    }
 
-        // Register the user in the room.
-        roomPresenceService.addUser(
-                roomId,
-                sessionId,
-                username.trim()
-        );
+    private static List<String> sanitizeIdList(List<String> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return List.of();
+        }
+        return ids.stream()
+                .filter(id -> id != null && ELEMENT_ID_PATTERN.matcher(id).matches())
+                .limit(200)
+                .toList();
     }
-    }
+}

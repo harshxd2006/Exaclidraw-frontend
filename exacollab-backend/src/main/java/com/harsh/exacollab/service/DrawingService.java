@@ -1,11 +1,12 @@
 package com.harsh.exacollab.service;
 
-import org.springframework.stereotype.Service;
-import java.util.List;
 import com.harsh.exacollab.dto.DrawingRequest;
 import com.harsh.exacollab.entity.Drawing;
 import com.harsh.exacollab.repository.DrawingRepository;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.stereotype.Service;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -18,56 +19,59 @@ public class DrawingService {
         this.drawingRepository = drawingRepository;
     }
 
-    public Drawing saveDrawing(DrawingRequest request) {
-
+    public Drawing saveDrawing(DrawingRequest request, UUID ownerId) {
+        if (ownerId == null) {
+            throw new AccessDeniedException("Owner is required");
+        }
         Drawing drawing = new Drawing();
-
-        drawing.setTitle(request.getTitle());
+        drawing.setOwnerId(ownerId);
+        drawing.setTitle(request.getTitle().trim());
         drawing.setSceneData(request.getSceneData());
-
         return drawingRepository.save(drawing);
     }
 
-    public Optional<Drawing> getDrawingById(UUID id) {
-    return drawingRepository.findById(id);
-}
-
-    public DrawingRequest processDrawing(DrawingRequest request) {
-        return request;
+    public Optional<Drawing> getDrawingByIdForUser(UUID id, UUID userId) {
+        Optional<Drawing> existing = drawingRepository.findById(id);
+        if (existing.isEmpty()) {
+            return Optional.empty();
+        }
+        Drawing drawing = existing.get();
+        if (drawing.getOwnerId() == null || !drawing.getOwnerId().equals(userId)) {
+            throw new AccessDeniedException("Not authorized to access this drawing");
+        }
+        return Optional.of(drawing);
     }
 
-    public Optional<Drawing> updateDrawing(
-        UUID id, DrawingRequest request) {
+    public Optional<Drawing> updateDrawingForUser(UUID id, DrawingRequest request, UUID userId) {
+        Optional<Drawing> existingDrawing = drawingRepository.findById(id);
+        if (existingDrawing.isEmpty()) {
+            return Optional.empty();
+        }
 
-    Optional<Drawing> existingDrawing =
-            drawingRepository.findById(id);
+        Drawing drawing = existingDrawing.get();
+        if (drawing.getOwnerId() == null || !drawing.getOwnerId().equals(userId)) {
+            throw new AccessDeniedException("Not authorized to modify this drawing");
+        }
 
-    if (existingDrawing.isEmpty()) {
-        return Optional.empty();
+        drawing.setTitle(request.getTitle().trim());
+        drawing.setSceneData(request.getSceneData());
+        return Optional.of(drawingRepository.save(drawing));
     }
 
-    Drawing drawing = existingDrawing.get();
-
-    drawing.setTitle(request.getTitle());
-    drawing.setSceneData(request.getSceneData());
-
-    Drawing updatedDrawing = drawingRepository.save(drawing);
-
-    return Optional.of(updatedDrawing);
-}
-
-public boolean deleteDrawing(UUID id) {
-
-    if (!drawingRepository.existsById(id)) {
-        return false;
+    public boolean deleteDrawingForUser(UUID id, UUID userId) {
+        Optional<Drawing> existingDrawing = drawingRepository.findById(id);
+        if (existingDrawing.isEmpty()) {
+            return false;
+        }
+        Drawing drawing = existingDrawing.get();
+        if (drawing.getOwnerId() == null || !drawing.getOwnerId().equals(userId)) {
+            throw new AccessDeniedException("Not authorized to delete this drawing");
+        }
+        drawingRepository.deleteById(id);
+        return true;
     }
 
-    drawingRepository.deleteById(id);
-
-    return true;
-}
-
-public List<Drawing> getAllDrawings() {
-    return drawingRepository.findAll();
-}
+    public List<Drawing> getDrawingsForUser(UUID userId) {
+        return drawingRepository.findByOwnerId(userId);
+    }
 }

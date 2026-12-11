@@ -1,3 +1,5 @@
+import { getAuthHeaders, clearAuthSession } from "./auth-api.js";
+
 const API_BASE_URL = "http://localhost:8080/api";
 
 export async function createCloudDrawing(state, title) {
@@ -19,7 +21,8 @@ export async function createCloudDrawing(state, title) {
         method: "POST",
 
         headers: {
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
+            ...getAuthHeaders()
         },
 
         body: JSON.stringify({
@@ -27,6 +30,10 @@ export async function createCloudDrawing(state, title) {
             sceneData: sceneData
         })
     });
+
+    if (response.status === 401) {
+        clearAuthSession();
+    }
 
     const data = await response.json().catch(() => null);
 
@@ -56,12 +63,13 @@ export async function updateCloudDrawing(id, state, title) {
     };
 
     const response = await fetch(
-        `${API_BASE_URL}/drawings/${id}`,
+        `${API_BASE_URL}/drawings/${encodeURIComponent(id)}`,
         {
             method: "PUT",
 
             headers: {
-                "Content-Type": "application/json"
+                "Content-Type": "application/json",
+                ...getAuthHeaders()
             },
 
             body: JSON.stringify({
@@ -70,6 +78,10 @@ export async function updateCloudDrawing(id, state, title) {
             })
         }
     );
+
+    if (response.status === 401) {
+        clearAuthSession();
+    }
 
     const data = await response.json().catch(() => null);
 
@@ -85,8 +97,17 @@ export async function updateCloudDrawing(id, state, title) {
 export async function getCloudDrawing(id) {
 
     const response = await fetch(
-        `${API_BASE_URL}/drawings/${id}`
+        `${API_BASE_URL}/drawings/${encodeURIComponent(id)}`,
+        {
+            headers: {
+                ...getAuthHeaders()
+            }
+        }
     );
+
+    if (response.status === 401) {
+        clearAuthSession();
+    }
 
     const data = await response.json().catch(() => null);
 

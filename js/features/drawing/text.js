@@ -28,14 +28,29 @@ function getMeasurementContext() {
   return measurementCanvasCtx;
 }
 
-// Maps a numeric font family identifier to a complete CSS font-family stack.
-export function getFontFamilyName(fontFamilyId) {
-  switch (fontFamilyId) {
-    case FONT_FAMILIES.SANS_SERIF:
+// Maps a font family preset ID or allowlisted font name to a safe CSS font-family stack.
+export function getFontFamilyName(fontFamily) {
+  const key = typeof fontFamily === 'string'
+    ? fontFamily.trim().toLowerCase()
+    : (Number.isInteger(fontFamily) ? String(fontFamily) : '1');
+
+  switch (key) {
+    case '2':
+    case 'inter':
+    case 'helvetica':
+    case 'arial':
+    case 'sans-serif':
       return "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-    case FONT_FAMILIES.MONOSPACE:
+    case '3':
+    case 'courier':
+    case 'courier new':
+    case 'cascadia':
+    case 'monospace':
       return "'Courier New', Courier, monospace";
-    case FONT_FAMILIES.HAND_DRAWN:
+    case '1':
+    case 'caveat':
+    case 'virgil':
+    case 'hand-drawn':
     default:
       return "'Caveat', cursive, sans-serif";
   }

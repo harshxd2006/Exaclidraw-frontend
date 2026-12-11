@@ -207,61 +207,8 @@
         <input type="file" id="file-input-load" accept=".excalidraw,.json" style="display: none;">
       </div>
 
-      <div class="topbar-right">
-
-              <!-- Online Collaborators -->
-      <div class="collaborators-wrapper">
-
-          <button
-              type="button"
-              class="collaborators-container"
-              id="collaborators-toggle"
-              aria-expanded="false"
-              aria-controls="collaborators-panel">
-
-              <span id="collaborators-count">0 online</span>
-
-              <div id="collaborators-list" class="collaborators-list">
-              </div>
-
-          </button>
-
-          <!-- Dropdown panel -->
-          <div
-              class="collaborators-panel"
-              id="collaborators-panel"
-              hidden>
-
-              <div class="collaborators-panel-header">
-                  People in this room
-              </div>
-
-              <div
-                  id="collaborators-panel-list"
-                  class="collaborators-panel-list">
-              </div>
-
-          </div>
-
-      </div>
-        <!-- Quick Export Button -->
-        <button type="button" class="topbar-action-btn" id="btn-quick-export" title="Export image (Ctrl+Shift+E)"
-          aria-label="Export image">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-            stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-            <polyline points="7 10 12 15 17 10"></polyline>
-            <line x1="12" y1="15" x2="12" y2="3"></line>
-          </svg>
-          <span>Export</span>
-        </button>
-      </div>
-    </header>
-
-    
-
-    <!-- Floating Shape Toolbar Container -->
-    <nav id="toolbar-container" class="ui-layer toolbar-container">
+      <!-- Center Floating Shape Toolbar Container -->
+      <nav id="toolbar-container" class="toolbar-container">
       <div class="toolbar" role="toolbar" aria-label="Drawing Tools">
         <!-- Lock Tool Toggle -->
         <button type="button" class="tool-btn" id="tool-lock" data-tool="lock" title="Keep selected tool active (Q)"
@@ -383,6 +330,57 @@
         </button>
       </div>
     </nav>
+
+      <div class="topbar-right">
+
+        <!-- Online Collaborators -->
+        <div class="collaborators-wrapper">
+
+          <button
+              type="button"
+              class="collaborators-container"
+              id="collaborators-toggle"
+              aria-expanded="false"
+              aria-controls="collaborators-panel">
+
+              <span id="collaborators-count">0 online</span>
+
+              <div id="collaborators-list" class="collaborators-list">
+              </div>
+
+          </button>
+
+          <!-- Dropdown panel -->
+          <div
+              class="collaborators-panel"
+              id="collaborators-panel"
+              hidden>
+
+              <div class="collaborators-panel-header">
+                  People in this room
+              </div>
+
+              <div
+                  id="collaborators-panel-list"
+                  class="collaborators-panel-list">
+              </div>
+
+          </div>
+
+        </div>
+        <!-- Quick Export Button -->
+        <button type="button" class="topbar-action-btn" id="btn-quick-export" title="Export image (Ctrl+Shift+E)"
+          aria-label="Export image">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          <span>Export</span>
+        </button>
+      </div>
+    </header>
 
     <!-- Element Properties Panel Container -->
     <aside id="properties-panel-container" class="ui-layer properties-panel-container">

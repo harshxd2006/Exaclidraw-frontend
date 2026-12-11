@@ -1,5 +1,6 @@
 
 import { Client } from "@stomp/stompjs";
+import { requestWsTicket } from "./auth-api.js";
 
 let stompClient = null;
 let drawingSubscription = null;
@@ -26,8 +27,10 @@ export function connectDrawingRoom(
     onCursorReceived,
     onCursorLeft,
     onDrawingDeltaReceived,
-     onSelectionReceived,
-     onLockUpdate
+    onSelectionReceived,
+    onLockUpdate,
+    onSessionEstablished,
+    onAuthError
 ) {
 
     currentRoomId = roomId;
@@ -37,6 +40,29 @@ export function connectDrawingRoom(
         brokerURL: "ws://localhost:8080/ws",
 
         reconnectDelay: 3000,
+
+        beforeConnect: async () => {
+            try {
+                const ticketData = await requestWsTicket();
+                stompClient.brokerURL = `ws://localhost:8080/ws?ticket=${encodeURIComponent(ticketData.ticket)}`;
+                if (onSessionEstablished) {
+                    onSessionEstablished({
+                        clientId: ticketData.clientId,
+                        username: ticketData.user?.username || username
+                    });
+                }
+            } catch (err) {
+                console.error("[Collab] Failed to acquire WebSocket ticket:", err);
+                if (err.status === 401 || err.status === 403) {
+                    stompClient.reconnectDelay = 0;
+                    await stompClient.deactivate().catch(() => {});
+                    if (onAuthError) {
+                        onAuthError(err);
+                    }
+                }
+                throw err;
+            }
+        },
 
         // Runs after successful connection.
         onConnect: () => {
@@ -60,8 +86,6 @@ export function connectDrawingRoom(
         (frame) => {
 
             const usernames = JSON.parse(frame.body);
-
-            console.log("[Presence] Online users:", usernames);
 
             if (onPresenceReceived) {
                 onPresenceReceived(usernames);
@@ -117,8 +141,6 @@ export function connectDrawingRoom(
 
                     const message = JSON.parse(frame.body);
 
-                    console.log("[Collaboration] Lock update received:", message);
-
                     if (onLockUpdate) {
                         onLockUpdate(message);
                     }
@@ -132,11 +154,6 @@ export function connectDrawingRoom(
 
                 const disconnectedSessionId = frame.body;
 
-                console.log(
-                    "[Cursor] Disconnected session:",
-                    disconnectedSessionId
-                );
-
                 if (onCursorLeft) {
                     onCursorLeft(disconnectedSessionId);
                 }
@@ -146,7 +163,7 @@ export function connectDrawingRoom(
         // Tell the backend that this user has joined.
         stompClient.publish({
             destination: `/app/rooms/${roomId}/join`,
-            body: username || "Guest"
+            body: ""
         });
 
             // Request the previous room drawing.
@@ -155,11 +172,6 @@ export function connectDrawingRoom(
                 (frame) => {
 
                     const message = JSON.parse(frame.body);
-
-                    console.log(
-                        "[Collaboration] Previous room drawing received:",
-                        message
-                    );
 
                     if (!Array.isArray(message.elements)) {
                         return;
@@ -178,8 +190,34 @@ export function connectDrawingRoom(
             );
         },
 
-        onStompError: (frame) => {
-            console.error("STOMP error:", frame.body);
+        onStompError: async (frame) => {
+            const msg = frame.headers?.message || frame.body || "STOMP connection rejected";
+            console.error("STOMP error:", msg);
+            if (stompClient) {
+                stompClient.reconnectDelay = 0;
+                await stompClient.deactivate().catch(() => {});
+            }
+            if (onAuthError) {
+                const err = new Error(msg);
+                err.status = 403;
+                onAuthError(err);
+            }
+        },
+
+        onWebSocketClose: async (event) => {
+            if (event && event.code === 4003) {
+                if (stompClient) {
+                    stompClient.reconnectDelay = 0;
+                    await stompClient.deactivate().catch(() => {});
+                }
+                currentRoomId = null;
+                if (onAuthError) {
+                    const err = new Error(event.reason || "You were removed from this room by the owner.");
+                    err.status = 403;
+                    err.evicted = true;
+                    onAuthError(err);
+                }
+            }
         },
 
         onWebSocketError: (event) => {
