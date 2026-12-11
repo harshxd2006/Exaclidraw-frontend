@@ -85,8 +85,8 @@ export function syncPropertiesPanelUI(state) {
   const selectedIds = Object.keys(state.selectedElementIds);
   const defaultStyleMode = isDefaultStyleMode(state);
 
-  // Show when elements are selected, or when a drawing tool needs default style controls.
-  if (selectedIds.length === 0 && !defaultStyleMode) {
+  // Show when elements are selected, or when a drawing tool needs default style controls (disabled in read-only mode).
+  if (state.isReadOnly || (selectedIds.length === 0 && !defaultStyleMode)) {
     panel.style.opacity = '0';
     panel.style.pointerEvents = 'none';
     panel.style.transform = 'translateX(-8px)';

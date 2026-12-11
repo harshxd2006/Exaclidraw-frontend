@@ -21,8 +21,10 @@ import java.util.regex.Pattern;
 @Component
 public class StompSecurityChannelInterceptor implements ChannelInterceptor {
 
+    public static final String READ_ONLY_DENIED_MESSAGE = "Read-only room members cannot modify elements";
+
     private static final Pattern TOPIC_ROOM_PATTERN = Pattern.compile(
-            "^/topic/rooms/([a-zA-Z0-9_-]{3,80})/(drawing|presence|cursor|cursor-left|drawing-delta|selection|locks)$"
+            "^/topic/rooms/([a-zA-Z0-9_-]{3,80})/(drawing|presence|cursor|cursor-left|drawing-delta|selection|locks|members)$"
     );
     private static final Pattern APP_SUBSCRIBE_ROOM_PATTERN = Pattern.compile(
             "^/app/rooms/([a-zA-Z0-9_-]{3,80})/(drawing|presence)$"
@@ -138,7 +140,7 @@ public class StompSecurityChannelInterceptor implements ChannelInterceptor {
 
         if (("drawing-delta".equals(action) || "lock".equals(action) || "unlock".equals(action))
                 && !membership.getRole().canEdit()) {
-            throw new AccessDeniedException("Read-only room members cannot modify elements");
+            throw new AccessDeniedException(READ_ONLY_DENIED_MESSAGE);
         }
     }
 

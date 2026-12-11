@@ -82,6 +82,11 @@ export function startTextEditor({
   existingElement = null,
   onClose = null
 }) {
+  const initialState = getState();
+  if (initialState.isReadOnly) {
+    return;
+  }
+
   // If an editor is already open, commit it before starting a new one.
   if (isEditingText()) {
     commitTextEditor();
@@ -280,6 +285,10 @@ export function startTextEditor({
 // Commits changes from the active textarea to the application state.
 export function commitTextEditor() {
   if (!activeTextarea || isCommitting) {
+    return;
+  }
+  if (getState().isReadOnly) {
+    cancelTextEditor();
     return;
   }
 

@@ -65,17 +65,18 @@ export function showContextMenu(clientX, clientY, targetScenePos = null, lockedE
   };
 
   const hasSelection = selectedCount > 0;
+  const canEdit = !state.isReadOnly;
   setItemEnabled(copyBtn, hasSelection);
-  setItemEnabled(cutBtn, hasSelection);
-  setItemEnabled(duplicateBtn, hasSelection);
-  setItemEnabled(groupBtn, canGroupSelection(state));
-  setItemEnabled(ungroupBtn, canUngroupSelection(state));
-  setItemEnabled(deleteBtn, hasSelection);
-  setItemEnabled(bringFwdBtn, hasSelection);
-  setItemEnabled(bringFrontBtn, hasSelection);
-  setItemEnabled(sendBwdBtn, hasSelection);
-  setItemEnabled(sendBackBtn, hasSelection);
-  setItemEnabled(pasteBtn, canPaste);
+  setItemEnabled(cutBtn, canEdit && hasSelection);
+  setItemEnabled(duplicateBtn, canEdit && hasSelection);
+  setItemEnabled(groupBtn, canEdit && canGroupSelection(state));
+  setItemEnabled(ungroupBtn, canEdit && canUngroupSelection(state));
+  setItemEnabled(deleteBtn, canEdit && hasSelection);
+  setItemEnabled(bringFwdBtn, canEdit && hasSelection);
+  setItemEnabled(bringFrontBtn, canEdit && hasSelection);
+  setItemEnabled(sendBwdBtn, canEdit && hasSelection);
+  setItemEnabled(sendBackBtn, canEdit && hasSelection);
+  setItemEnabled(pasteBtn, canEdit && canPaste);
   setItemEnabled(toggleGridBtn, true);
 
   if (toggleGridBtn) {
@@ -98,6 +99,7 @@ export function showContextMenu(clientX, clientY, targetScenePos = null, lockedE
       ? state.elements.find(el => el.id === lastLockedHitId)
       : null;
     const isLocked = (singleEl && singleEl.isLocked) || (lockedEl && lockedEl.isLocked);
+    setItemEnabled(lockBtn, canEdit && Boolean(singleEl || lockedEl));
     lockLabel.textContent = isLocked ? 'Unlock element' : 'Lock element';
     setItemEnabled(lockBtn, selectedCount > 0 || !!lastLockedHitId);
   }

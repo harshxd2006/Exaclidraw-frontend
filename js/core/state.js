@@ -82,6 +82,9 @@ const state = {
   gridSize: 20,
   showGrid: true,
 
+  // Read-only room flag (enforced when the active collaborative room role is VIEWER).
+  isReadOnly: false,
+
   // Temporary preview element being drawn before mouse release (rendered only on interactive-canvas).
   currentDraftElement: null
 };
@@ -129,12 +132,34 @@ export function notify() {
   }
 }
 
+export function isReadOnlyMode() {
+  return Boolean(state.isReadOnly);
+}
+
+export function setReadOnlyMode(readOnly) {
+  const next = Boolean(readOnly);
+  if (state.isReadOnly === next) {
+    return;
+  }
+  state.isReadOnly = next;
+  if (next) {
+    state.currentDraftElement = null;
+    if (state.activeTool.type !== 'selection' && state.activeTool.type !== 'hand') {
+      state.activeTool.type = 'selection';
+    }
+    state.activeTool.locked = false;
+  }
+  notify();
+}
+
 // Resets canvas elements with undo snapshot recording.
 export function resetCanvas() {
+  if (state.isReadOnly) return false;
   recordSnapshot(state);
   state.elements = [];
   state.selectedElementIds = {};
   notify();
+  return true;
 }
 
 // Updates top-level state properties and notifies all registered subscribers.
@@ -149,6 +174,7 @@ export function setState(updater) {
 
 // Appends a new committed element to the scene.
 export function addElement(element, skipHistory = false) {
+  if (state.isReadOnly) return null;
   if (!skipHistory) {
     recordSnapshot(state);
   }
@@ -159,6 +185,7 @@ export function addElement(element, skipHistory = false) {
 
 // Updates an existing element by ID.
 export function updateElement(id, updates) {
+  if (state.isReadOnly) return false;
   const index = state.elements.findIndex(elem => elem.id === id);
   if (index !== -1) {
     state.elements[index] = {
@@ -167,11 +194,14 @@ export function updateElement(id, updates) {
       version: (state.elements[index].version || 1) + 1
     };
     notify();
+    return true;
   }
+  return false;
 }
 
 // Updates multiple elements simultaneously with a single subscriber notification.
 export function updateElements(updatesMap) {
+  if (state.isReadOnly) return false;
   let hasChanges = false;
   for (let i = 0; i < state.elements.length; i++) {
     const el = state.elements[i];
@@ -188,10 +218,14 @@ export function updateElements(updatesMap) {
   if (hasChanges) {
     notify();
   }
+  return hasChanges;
 }
 
 // Sets or updates the active draft preview element.
 export function setDraftElement(draftElement) {
+  if (state.isReadOnly && draftElement && draftElement.type !== 'selection') {
+    return;
+  }
   state.currentDraftElement = draftElement;
   notify();
 }
@@ -245,6 +279,7 @@ export function setViewport(newViewport) {
 
 // Updates a specific visual or styling property for all selected elements, or updates default properties if nothing is selected.
 export function setElementProperty(property, value) {
+  if (state.isReadOnly) return false;
   if (
     (property === 'strokeColor' || property === 'backgroundColor') &&
     typeof value === 'string' &&
@@ -289,6 +324,9 @@ export function setElementProperty(property, value) {
 
 // Deletes all currently selected elements from the scene.
 export function deleteSelectedElements() {
+  if (state.isReadOnly) {
+    return false;
+  }
   const existingElementIds = new Set(
     state.elements.filter(el => el && !el.isDeleted).map(el => el.id)
   );
@@ -331,6 +369,9 @@ export function deleteSelectedElements() {
 
 // Duplicates all currently selected elements with an offset and selects the new clones.
 export function duplicateSelectedElements() {
+  if (state.isReadOnly) {
+    return false;
+  }
   const selectedIds = Object.keys(state.selectedElementIds);
   if (selectedIds.length === 0) {
     return;
@@ -365,6 +406,7 @@ export function duplicateSelectedElements() {
 
 // Sends selected elements one step backwards (downwards in layer order).
 export function sendBackward() {
+  if (state.isReadOnly) return;
   const selectedIds = Object.keys(state.selectedElementIds);
   if (selectedIds.length === 0) return;
   recordSnapshot(state);
@@ -374,6 +416,7 @@ export function sendBackward() {
 
 // Brings selected elements one step forwards (upwards in layer order).
 export function bringForward() {
+  if (state.isReadOnly) return;
   const selectedIds = Object.keys(state.selectedElementIds);
   if (selectedIds.length === 0) return;
   recordSnapshot(state);
@@ -383,6 +426,7 @@ export function bringForward() {
 
 // Sends selected elements to the very bottom of the canvas.
 export function sendToBack() {
+  if (state.isReadOnly) return;
   const selectedIds = Object.keys(state.selectedElementIds);
   if (selectedIds.length === 0) return;
   recordSnapshot(state);
@@ -392,6 +436,7 @@ export function sendToBack() {
 
 // Brings selected elements to the very top of the canvas.
 export function bringToFront() {
+  if (state.isReadOnly) return;
   const selectedIds = Object.keys(state.selectedElementIds);
   if (selectedIds.length === 0) return;
   recordSnapshot(state);
@@ -401,6 +446,7 @@ export function bringToFront() {
 
 // Rolls back to the previous state snapshot in the undo history stack.
 export function undo() {
+  if (state.isReadOnly) return false;
   if (typeof historyActionHandler === 'function') {
     return historyActionHandler('undo', () => historyUndo(state, notify));
   }
@@ -409,6 +455,7 @@ export function undo() {
 
 // Replays the next state snapshot in the redo history stack.
 export function redo() {
+  if (state.isReadOnly) return false;
   if (typeof historyActionHandler === 'function') {
     return historyActionHandler('redo', () => historyRedo(state, notify));
   }
@@ -422,11 +469,13 @@ export function copySelected() {
 
 // Cuts the currently selected elements to clipboard and removes them.
 export function cutSelected() {
+  if (state.isReadOnly) return false;
   return cutSelectedElements(state, deleteSelectedElements);
 }
 
 // Pastes elements from clipboard into the scene.
 export function pasteSelected(targetScenePos = null) {
+  if (state.isReadOnly) return false;
   const success = clipboardPaste(state, { targetScenePos });
   if (success) {
     notify();
@@ -436,6 +485,7 @@ export function pasteSelected(targetScenePos = null) {
 
 // Handles system paste events
 export function handlePaste(event, targetScenePos = null) {
+  if (state.isReadOnly) return false;
   return handleSystemPaste(event, state, notify, targetScenePos);
 }
 
@@ -456,7 +506,7 @@ export function setGridSize(size) {
 
 // Groups currently selected elements together with undo snapshot recording.
 export function groupSelectedElements() {
-  if (!canGroupSelection(state)) {
+  if (state.isReadOnly || !canGroupSelection(state)) {
     return false;
   }
   recordSnapshot(state);
@@ -470,7 +520,7 @@ export function groupSelectedElements() {
 
 // Ungroups currently selected elements with undo snapshot recording.
 export function ungroupSelectedElements() {
-  if (!canUngroupSelection(state)) {
+  if (state.isReadOnly || !canUngroupSelection(state)) {
     return false;
   }
   recordSnapshot(state);
@@ -485,6 +535,7 @@ export function ungroupSelectedElements() {
 
 /** Locks all currently selected elements (they can no longer be moved/resized/deleted). */
 export function lockSelectedElements() {
+  if (state.isReadOnly) return;
   const selectedIds = Object.keys(state.selectedElementIds);
   if (selectedIds.length === 0) return;
   recordSnapshot(state);
@@ -500,6 +551,7 @@ export function lockSelectedElements() {
 
 /** Unlocks all currently selected elements. */
 export function unlockSelectedElements() {
+  if (state.isReadOnly) return;
   const selectedIds = Object.keys(state.selectedElementIds);
   if (selectedIds.length === 0) return;
   recordSnapshot(state);
@@ -513,6 +565,7 @@ export function unlockSelectedElements() {
 
 /** Toggles the locked state of a single element by ID (for context-menu use). */
 export function toggleLockElement(elementId) {
+  if (state.isReadOnly) return;
   const el = state.elements.find(e => e.id === elementId);
   if (!el) return;
   recordSnapshot(state);

@@ -151,7 +151,7 @@ function syncToolbar(state) {
 
   const selectedIds = Object.keys(state.selectedElementIds || {});
 
-  if (selectedIds.length === 0) {
+  if (state.isReadOnly || selectedIds.length === 0) {
     toolbarEl.style.display = 'none';
     return;
   }

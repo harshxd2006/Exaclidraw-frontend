@@ -1,15 +1,19 @@
 package com.harsh.exacollab.listener;
 
+import com.harsh.exacollab.dto.RoomMembershipMessage;
 import com.harsh.exacollab.security.WsSessionRegistry;
 import com.harsh.exacollab.security.WsTicketService;
 import com.harsh.exacollab.security.WsTransportSessionTracker;
 import com.harsh.exacollab.service.RoomLockService;
 import com.harsh.exacollab.service.RoomMemberEvictedEvent;
 import com.harsh.exacollab.service.RoomMemberRoleDowngradedEvent;
+import com.harsh.exacollab.service.RoomMembershipChangedEvent;
 import com.harsh.exacollab.service.RoomPresenceService;
 import com.harsh.exacollab.service.WebSocketSessionInvalidationEvent;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.event.EventListener;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
@@ -30,13 +34,23 @@ public class WebSocketEventListener {
     private final WsSessionRegistry wsSessionRegistry;
     private final WsTransportSessionTracker wsTransportSessionTracker;
     private final WsTicketService wsTicketService;
+    private final SimpMessagingTemplate messagingTemplate;
 
     public WebSocketEventListener(
             RoomPresenceService roomPresenceService,
             RoomLockService roomLockService,
             WsSessionRegistry wsSessionRegistry,
             WsTransportSessionTracker wsTransportSessionTracker) {
-        this(roomPresenceService, roomLockService, wsSessionRegistry, wsTransportSessionTracker, null);
+        this(roomPresenceService, roomLockService, wsSessionRegistry, wsTransportSessionTracker, null, null);
+    }
+
+    public WebSocketEventListener(
+            RoomPresenceService roomPresenceService,
+            RoomLockService roomLockService,
+            WsSessionRegistry wsSessionRegistry,
+            WsTransportSessionTracker wsTransportSessionTracker,
+            WsTicketService wsTicketService) {
+        this(roomPresenceService, roomLockService, wsSessionRegistry, wsTransportSessionTracker, wsTicketService, null);
     }
 
     @Autowired
@@ -45,12 +59,14 @@ public class WebSocketEventListener {
             RoomLockService roomLockService,
             WsSessionRegistry wsSessionRegistry,
             WsTransportSessionTracker wsTransportSessionTracker,
-            WsTicketService wsTicketService) {
+            WsTicketService wsTicketService,
+            ObjectProvider<SimpMessagingTemplate> messagingTemplateProvider) {
         this.roomPresenceService = roomPresenceService;
         this.roomLockService = roomLockService;
         this.wsSessionRegistry = wsSessionRegistry;
         this.wsTransportSessionTracker = wsTransportSessionTracker;
         this.wsTicketService = wsTicketService;
+        this.messagingTemplate = messagingTemplateProvider != null ? messagingTemplateProvider.getIfAvailable() : null;
     }
 
     @EventListener
@@ -77,6 +93,23 @@ public class WebSocketEventListener {
         for (String sessionId : event.sessionIds()) {
             roomLockService.releaseLocksForSession(sessionId);
         }
+    }
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void handleMembershipChanged(RoomMembershipChangedEvent event) {
+        if (event == null || messagingTemplate == null || event.roomId() == null || event.roomId().isBlank()) {
+            return;
+        }
+        messagingTemplate.convertAndSend(
+                "/topic/rooms/" + event.roomId() + "/members",
+                new RoomMembershipMessage(
+                        event.roomId(),
+                        event.targetUserId(),
+                        event.targetUsername(),
+                        event.role(),
+                        event.action()
+                )
+        );
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)

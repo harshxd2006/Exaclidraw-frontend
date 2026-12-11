@@ -83,8 +83,14 @@ function renderLayersList(state) {
     visBtn.title = isHidden ? 'Show element' : 'Hide element';
     visBtn.setAttribute('aria-label', isHidden ? 'Show' : 'Hide');
     visBtn.innerHTML = isHidden ? EYE_CLOSED : EYE_OPEN;
+    visBtn.disabled = Boolean(state.isReadOnly);
+    if (state.isReadOnly) {
+      visBtn.style.opacity = '0.35';
+      visBtn.style.pointerEvents = 'none';
+    }
     visBtn.addEventListener('click', e => {
       e.stopPropagation();
+      if (getState().isReadOnly) return;
       const target = getState().elements.find(item => item.id === el.id);
       if (target) {
         updateElement(el.id, { isHidden: !target.isHidden });
@@ -107,8 +113,14 @@ function renderLayersList(state) {
     lockBtn.title = isLocked ? 'Unlock element' : 'Lock element';
     lockBtn.setAttribute('aria-label', isLocked ? 'Unlock' : 'Lock');
     lockBtn.innerHTML = isLocked ? LOCK_ICON : UNLOCK_ICON;
+    lockBtn.disabled = Boolean(state.isReadOnly);
+    if (state.isReadOnly) {
+      lockBtn.style.opacity = '0.35';
+      lockBtn.style.pointerEvents = 'none';
+    }
     lockBtn.addEventListener('click', e => {
       e.stopPropagation();
+      if (getState().isReadOnly) return;
       toggleLockElement(el.id);
     });
 

@@ -20,6 +20,8 @@ export const VALID_TOOLS = [
   'eraser'
 ];
 
+export const READ_ONLY_ALLOWED_TOOLS = new Set(['selection', 'hand']);
+
 // Updates the canvas cursor according to the active tool.
 export function updateCanvasCursor(toolType) {
   const container = canvasElements.container;
@@ -52,6 +54,9 @@ export function setTool(toolType) {
   }
 
   const state = getState();
+  if (state.isReadOnly && !READ_ONLY_ALLOWED_TOOLS.has(toolType)) {
+    return;
+  }
 
   // If changing to a drawing tool, clear existing element selection.
   if (toolType !== 'selection') {
@@ -72,6 +77,9 @@ export function setTool(toolType) {
 // Toggles whether the active tool remains selected after drawing a shape.
 export function toggleLock() {
   const state = getState();
+  if (state.isReadOnly) {
+    return false;
+  }
   const newLockedState = !state.activeTool.locked;
 
   setState(currentState => {

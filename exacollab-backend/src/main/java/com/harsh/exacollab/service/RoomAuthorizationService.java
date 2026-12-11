@@ -258,6 +258,13 @@ public class RoomAuthorizationService {
         member.setRole(invite.getRole());
         roomMemberRepository.save(member);
 
+        String username = userRepository.findById(userId)
+                .map(User::getUsername)
+                .orElse("Member");
+        eventPublisher.publishEvent(new RoomMembershipChangedEvent(
+                roomId, userId, username, member.getRole(), "MEMBER_ADDED"
+        ));
+
         return new RoomWithRole(room, member.getRole());
     }
 
@@ -285,6 +292,10 @@ public class RoomAuthorizationService {
         member.setUserId(targetUser.getId());
         member.setRole(assignedRole);
         roomMemberRepository.save(member);
+
+        eventPublisher.publishEvent(new RoomMembershipChangedEvent(
+                roomId, targetUser.getId(), targetUser.getUsername(), assignedRole, "MEMBER_ADDED"
+        ));
 
         return new MemberSummary(targetUser.getId(), targetUser.getUsername(), assignedRole);
     }
@@ -333,6 +344,9 @@ public class RoomAuthorizationService {
         String username = userRepository.findById(targetUserId)
                 .map(User::getUsername)
                 .orElse("Member");
+        eventPublisher.publishEvent(new RoomMembershipChangedEvent(
+                roomId, targetUserId, username, newRole, "ROLE_UPDATED"
+        ));
         return new MemberSummary(targetUserId, username, newRole);
     }
 
@@ -354,7 +368,13 @@ public class RoomAuthorizationService {
             throw new IllegalArgumentException("User is not a member of this room");
         }
 
+        String username = userRepository.findById(targetUserId)
+                .map(User::getUsername)
+                .orElse("Member");
         roomMemberRepository.deleteByRoomIdAndUserId(roomId, targetUserId);
+        eventPublisher.publishEvent(new RoomMembershipChangedEvent(
+                roomId, targetUserId, username, RoomRole.VIEWER, "MEMBER_REMOVED"
+        ));
 
         // Immediately evict active WebSocket room bindings and publish eviction for locks/presence cleanup.
         List<String> sessionIds = wsSessionRegistry.getSessionIdsForUserInRoom(targetUserId, roomId);

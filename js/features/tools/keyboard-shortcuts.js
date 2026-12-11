@@ -104,16 +104,21 @@ function handleKeyDown(event) {
     return;
   }
 
+  const state = getState();
+
   // Handle Lock Tool toggle shortcut (Q key).
   if (event.key === 'q' || event.key === 'Q') {
     event.preventDefault();
-    toggleLock();
+    if (!state.isReadOnly) {
+      toggleLock();
+    }
     return;
   }
 
   // Handle Undo (Ctrl+Z / Cmd+Z) and Redo (Ctrl+Shift+Z / Cmd+Shift+Z / Ctrl+Y / Cmd+Y)
   if ((event.ctrlKey || event.metaKey) && (event.key === 'z' || event.key === 'Z')) {
     event.preventDefault();
+    if (state.isReadOnly) return;
     if (event.shiftKey) {
       redo();
     } else {
@@ -124,7 +129,9 @@ function handleKeyDown(event) {
 
   if ((event.ctrlKey || event.metaKey) && (event.key === 'y' || event.key === 'Y')) {
     event.preventDefault();
-    redo();
+    if (!state.isReadOnly) {
+      redo();
+    }
     return;
   }
 
@@ -139,6 +146,10 @@ function handleKeyDown(event) {
 
   // Handle Ctrl+X / Cmd+X for Cut
   if ((event.ctrlKey || event.metaKey) && (event.key === 'x' || event.key === 'X')) {
+    if (state.isReadOnly) {
+      event.preventDefault();
+      return;
+    }
     const cut = cutSelected();
     if (cut) {
       event.preventDefault();
@@ -157,20 +168,25 @@ function handleKeyDown(event) {
   // Handle Delete / Backspace for removing selected elements
   if (event.key === 'Delete' || event.key === 'Backspace') {
     event.preventDefault();
-    deleteSelectedElements();
+    if (!state.isReadOnly) {
+      deleteSelectedElements();
+    }
     return;
   }
 
   // Handle Ctrl+D / Cmd+D for duplicating selected elements
   if ((event.ctrlKey || event.metaKey) && (event.key === 'd' || event.key === 'D')) {
     event.preventDefault();
-    duplicateSelectedElements();
+    if (!state.isReadOnly) {
+      duplicateSelectedElements();
+    }
     return;
   }
 
   // Handle Ctrl+G / Cmd+G for Group / Ungroup
   if ((event.ctrlKey || event.metaKey) && (event.key === 'g' || event.key === 'G')) {
     event.preventDefault();
+    if (state.isReadOnly) return;
     if (event.shiftKey) {
       ungroupSelectedElements();
     } else {
@@ -182,6 +198,7 @@ function handleKeyDown(event) {
   // Handle Ctrl+Shift+L for Lock / Unlock element
   if ((event.ctrlKey || event.metaKey) && event.shiftKey && (event.key === 'l' || event.key === 'L')) {
     event.preventDefault();
+    if (state.isReadOnly) return;
     const s = getState();
     const ids = Object.keys(s.selectedElementIds || {});
     if (ids.length === 1) {
@@ -196,6 +213,7 @@ function handleKeyDown(event) {
   const isBracketLeft = event.key === '[' || event.key === '{' || event.code === 'BracketLeft';
   if ((event.ctrlKey || event.metaKey) && isBracketLeft) {
     event.preventDefault();
+    if (state.isReadOnly) return;
     if (event.shiftKey) {
       sendToBack();
     } else {
@@ -208,6 +226,7 @@ function handleKeyDown(event) {
   const isBracketRight = event.key === ']' || event.key === '}' || event.code === 'BracketRight';
   if ((event.ctrlKey || event.metaKey) && isBracketRight) {
     event.preventDefault();
+    if (state.isReadOnly) return;
     if (event.shiftKey) {
       bringToFront();
     } else {

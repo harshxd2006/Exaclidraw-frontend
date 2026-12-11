@@ -17,9 +17,15 @@ let cursorLeftSubscription = null;
 let deltaSubscription = null;
 let selectionSubscription = null;
 let lockSubscription = null;
+let membershipSubscription = null;
 let connectionSeq = 0;
 let reconnectAttempts = 0;
 let connectTransitionPromise = Promise.resolve();
+let collaborationCanEdit = true;
+
+export function setCollaborationCanEdit(canEdit) {
+    collaborationCanEdit = Boolean(canEdit);
+}
 
 export function computeReconnectDelayMs(attempt, randomFn = Math.random) {
     const exp = Math.min(Math.max(0, attempt), 4);
@@ -52,6 +58,8 @@ function clearSubscriptions() {
     selectionSubscription = null;
     lockSubscription?.unsubscribe();
     lockSubscription = null;
+    membershipSubscription?.unsubscribe();
+    membershipSubscription = null;
 }
 
 // Connect to a drawing room.
@@ -66,7 +74,8 @@ export function connectDrawingRoom(
     onSelectionReceived,
     onLockUpdate,
     onSessionEstablished,
-    onAuthError
+    onAuthError,
+    extraCallbacks = {}
 ) {
     const attemptSeq = ++connectionSeq;
 
@@ -241,6 +250,17 @@ export function connectDrawingRoom(
                         }
                     );
 
+                    // Listen for real-time room membership and role updates.
+                    membershipSubscription = client.subscribe(
+                        `/topic/rooms/${roomId}/members`,
+                        (frame) => {
+                            const message = JSON.parse(frame.body);
+                            if (extraCallbacks?.onMembershipChanged) {
+                                extraCallbacks.onMembershipChanged(message);
+                            }
+                        }
+                    );
+
                     // Tell the backend that this user has joined.
                     client.publish({
                         destination: `/app/rooms/${roomId}/join`,
@@ -274,14 +294,29 @@ export function connectDrawingRoom(
                     if (attemptSeq !== connectionSeq || client !== stompClient) {
                         return;
                     }
+                    const errorCode = frame.headers?.["x-error-code"] || "";
                     const msg = frame.headers?.message || frame.body || "STOMP connection rejected";
-                    console.error("STOMP error:", msg);
+                    const isReadOnlyError =
+                        errorCode === "READ_ONLY" ||
+                        /read-only room members/i.test(msg);
+
+                    console.error("STOMP error:", msg, errorCode ? `(${errorCode})` : "");
                     client.reconnectDelay = 0;
                     await client.deactivate().catch(() => {});
                     if (client === stompClient) {
                         stompClient = null;
                         currentRoomId = null;
                     }
+
+                    if (isReadOnlyError && extraCallbacks?.onStompPermissionError) {
+                        extraCallbacks.onStompPermissionError({
+                            code: errorCode || "READ_ONLY",
+                            message: msg,
+                            roomId
+                        });
+                        return;
+                    }
+
                     if (onAuthError) {
                         const err = new Error(msg);
                         err.status = 403;
@@ -344,7 +379,7 @@ export function sendDrawingDelta(
     deletedElementVersions = {}
 ) {
 
-    if (!currentRoomId) {
+    if (!currentRoomId || !collaborationCanEdit) {
         return;
     }
 
@@ -437,6 +472,10 @@ export function sendCursorUpdate(sender, cursorId, x, y) {
 // Request ownership of an element lock.
 export function requestElementLock(elementId, username,clientId) {
 
+    if (!collaborationCanEdit) {
+        return false;
+    }
+
     if (!stompClient || !stompClient.connected) {
         console.warn("[Lock] Cannot request lock: WebSocket disconnected");
         return false;
@@ -458,6 +497,10 @@ export function requestElementLock(elementId, username,clientId) {
 
 // Release an element lock owned by this session.
 export function releaseElementLock(elementId) {
+
+    if (!collaborationCanEdit) {
+        return false;
+    }
 
     if (!stompClient || !stompClient.connected) {
         console.warn("[Lock] Cannot release lock: WebSocket disconnected");

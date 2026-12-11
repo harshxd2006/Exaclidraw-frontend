@@ -37,6 +37,13 @@
 
 .tool-btn:active { transform: scale(0.95); }
 
+.tool-btn:disabled,
+.tool-btn.is-disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
 .tool-btn svg {
   display: block;
   width: 17px;

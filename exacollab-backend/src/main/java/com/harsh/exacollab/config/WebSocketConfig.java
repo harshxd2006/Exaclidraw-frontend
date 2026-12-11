@@ -1,9 +1,11 @@
 package com.harsh.exacollab.config;
 
+import com.harsh.exacollab.security.RoomStompSubProtocolErrorHandler;
 import com.harsh.exacollab.security.StompSecurityChannelInterceptor;
 import com.harsh.exacollab.security.WsAuthHandshakeInterceptor;
 import com.harsh.exacollab.security.WsPrincipalHandshakeHandler;
 import com.harsh.exacollab.security.WsTransportSessionTracker;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.messaging.simp.config.ChannelRegistration;
 import org.springframework.messaging.simp.config.MessageBrokerRegistry;
@@ -22,6 +24,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     private final WsPrincipalHandshakeHandler wsPrincipalHandshakeHandler;
     private final StompSecurityChannelInterceptor stompSecurityChannelInterceptor;
     private final WsTransportSessionTracker wsTransportSessionTracker;
+    private final RoomStompSubProtocolErrorHandler roomStompSubProtocolErrorHandler;
 
     public WebSocketConfig(
             CorsConfig corsConfig,
@@ -29,16 +32,36 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
             WsPrincipalHandshakeHandler wsPrincipalHandshakeHandler,
             StompSecurityChannelInterceptor stompSecurityChannelInterceptor,
             WsTransportSessionTracker wsTransportSessionTracker) {
+        this(
+                corsConfig,
+                wsAuthHandshakeInterceptor,
+                wsPrincipalHandshakeHandler,
+                stompSecurityChannelInterceptor,
+                wsTransportSessionTracker,
+                new RoomStompSubProtocolErrorHandler()
+        );
+    }
+
+    @Autowired
+    public WebSocketConfig(
+            CorsConfig corsConfig,
+            WsAuthHandshakeInterceptor wsAuthHandshakeInterceptor,
+            WsPrincipalHandshakeHandler wsPrincipalHandshakeHandler,
+            StompSecurityChannelInterceptor stompSecurityChannelInterceptor,
+            WsTransportSessionTracker wsTransportSessionTracker,
+            RoomStompSubProtocolErrorHandler roomStompSubProtocolErrorHandler) {
         this.corsConfig = corsConfig;
         this.wsAuthHandshakeInterceptor = wsAuthHandshakeInterceptor;
         this.wsPrincipalHandshakeHandler = wsPrincipalHandshakeHandler;
         this.stompSecurityChannelInterceptor = stompSecurityChannelInterceptor;
         this.wsTransportSessionTracker = wsTransportSessionTracker;
+        this.roomStompSubProtocolErrorHandler = roomStompSubProtocolErrorHandler;
     }
 
     @Override
     public void registerStompEndpoints(StompEndpointRegistry registry) {
         String[] origins = corsConfig.getAllowedOrigins().toArray(new String[0]);
+        registry.setErrorHandler(roomStompSubProtocolErrorHandler);
         registry.addEndpoint("/ws")
                 .setHandshakeHandler(wsPrincipalHandshakeHandler)
                 .addInterceptors(wsAuthHandshakeInterceptor)

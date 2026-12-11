@@ -25,7 +25,9 @@ let callbacks = null;
 let overlayEl = null;
 let authBtnEl = null;
 let roomBtnEl = null;
+let roleBadgeEl = null;
 let manageMembersBtnEl = null;
+let activeModalMembershipHandler = null;
 
 function ensureStyles() {
     if (document.getElementById("collab-auth-styles")) return;
@@ -166,6 +168,14 @@ function ensureStyles() {
         background: var(--color-primary-light, rgba(40, 116, 91, 0.14));
         color: var(--color-primary, #28745b);
       }
+      .collab-role-badge.role-viewer {
+        background: rgba(217, 119, 6, 0.14);
+        color: #b45309;
+      }
+      [data-theme="dark"] .collab-role-badge.role-viewer {
+        background: rgba(251, 191, 36, 0.16);
+        color: #fbbf24;
+      }
       .collab-role-badge.status-active {
         background: var(--color-primary-light, rgba(40, 116, 91, 0.14));
         color: var(--color-primary, #28745b);
@@ -205,13 +215,136 @@ function updateTopbarLabels() {
         roomBtnEl.textContent = roomLabel;
         roomBtnEl.title = currentRoom ? `Active room: ${currentRoom.name} (${currentRoom.role})` : "Open Private Rooms";
     }
+    if (roleBadgeEl) {
+        if (currentUser && currentRoom && currentRoom.role) {
+            roleBadgeEl.style.display = "inline-flex";
+            roleBadgeEl.textContent = `Role: ${currentRoom.role}`;
+            roleBadgeEl.className = `collab-role-badge${currentRoom.role === "OWNER" ? " role-owner" : ""}${currentRoom.role === "VIEWER" ? " role-viewer" : ""}`;
+            roleBadgeEl.title = currentRoom.role === "VIEWER"
+                ? "Read-only access: you can view updates and pan/zoom, but cannot edit."
+                : `Current room role: ${currentRoom.role}`;
+        } else {
+            roleBadgeEl.style.display = "none";
+            roleBadgeEl.textContent = "";
+        }
+    }
     if (manageMembersBtnEl) {
         const isOwner = Boolean(currentUser && currentRoom && currentRoom.role === "OWNER");
         manageMembersBtnEl.style.display = isOwner ? "inline-flex" : "none";
     }
 }
 
+export function applyMembershipUpdateToState(userObj, roomObj, event) {
+    if (!event || !roomObj || event.roomId !== roomObj.id) {
+        return {
+            nextRoom: roomObj,
+            roleChanged: false,
+            previousRole: roomObj?.role || null,
+            currentRole: roomObj?.role || null,
+            memberRemovedForCurrentUser: false
+        };
+    }
+
+    if (userObj && event.userId === userObj.id) {
+        if (event.action === "MEMBER_REMOVED") {
+            return {
+                nextRoom: null,
+                roleChanged: false,
+                previousRole: roomObj.role || null,
+                currentRole: null,
+                memberRemovedForCurrentUser: true
+            };
+        }
+        if ((event.action === "ROLE_UPDATED" || event.action === "MEMBER_ADDED") && event.role) {
+            const previousRole = roomObj.role || null;
+            const roleChanged = event.role !== previousRole;
+            return {
+                nextRoom: { ...roomObj, role: event.role },
+                roleChanged,
+                previousRole,
+                currentRole: event.role,
+                memberRemovedForCurrentUser: false
+            };
+        }
+    }
+
+    return {
+        nextRoom: roomObj,
+        roleChanged: false,
+        previousRole: roomObj.role || null,
+        currentRole: roomObj.role || null,
+        memberRemovedForCurrentUser: false
+    };
+}
+
+function mergeMemberListFromEvent(members, event) {
+    if (!Array.isArray(members) || !event || !event.userId) {
+        return members;
+    }
+    if (event.action === "MEMBER_REMOVED") {
+        return members.filter(m => m.userId !== event.userId);
+    }
+    const idx = members.findIndex(m => m.userId === event.userId);
+    if (idx >= 0) {
+        const next = [...members];
+        next[idx] = {
+            ...next[idx],
+            username: event.username || next[idx].username,
+            role: event.role || next[idx].role
+        };
+        return next;
+    }
+    if (event.action === "MEMBER_ADDED" && event.role) {
+        return [
+            ...members,
+            {
+                userId: event.userId,
+                username: event.username || "Member",
+                role: event.role
+            }
+        ];
+    }
+    return members;
+}
+
+export function applyRoomMembershipEvent(event) {
+    const result = applyMembershipUpdateToState(currentUser, currentRoom, event);
+
+    if (result.memberRemovedForCurrentUser) {
+        handleRoomAccessRevoked("You were removed from this room.");
+        return result;
+    }
+
+    if (result.roleChanged) {
+        currentRoom = result.nextRoom;
+        updateTopbarLabels();
+        if (callbacks?.onRoleChanged) {
+            callbacks.onRoleChanged(result.currentRole, currentRoom, result.previousRole);
+        }
+    }
+
+    if (typeof activeModalMembershipHandler === "function") {
+        activeModalMembershipHandler(event);
+    }
+
+    return result;
+}
+
+export async function refreshCurrentRoomDetails(roomId) {
+    const room = await getRoomDetails(roomId);
+    if (room) {
+        const previousRole = currentRoom?.role || null;
+        currentRoom = room;
+        updateTopbarLabels();
+        if (callbacks?.onRoleChanged) {
+            callbacks.onRoleChanged(room.role, room, previousRole);
+        }
+    }
+    return room;
+}
+
 function closeModal() {
+    activeModalMembershipHandler = null;
     if (overlayEl) {
         overlayEl.style.display = "none";
         overlayEl.replaceChildren();
@@ -219,6 +352,7 @@ function closeModal() {
 }
 
 function openModal(buildFn) {
+    activeModalMembershipHandler = null;
     ensureStyles();
     if (!overlayEl) {
         overlayEl = document.createElement("div");
@@ -290,8 +424,11 @@ async function activateRoom(roomSummary) {
     updateTopbarLabels();
     setRoomUrlParam(roomSummary.id);
     closeModal();
+    if (callbacks?.onRoleChanged) {
+        callbacks.onRoleChanged(roomSummary.role, roomSummary, null);
+    }
     if (callbacks?.onConnectRoom) {
-        await callbacks.onConnectRoom(roomSummary.id, currentUser);
+        await callbacks.onConnectRoom(roomSummary.id, currentUser, roomSummary);
     }
 }
 
@@ -299,6 +436,9 @@ export function handleRoomAccessRevoked(message = "You no longer have access to 
     currentRoom = null;
     setRoomUrlParam(null);
     updateTopbarLabels();
+    if (callbacks?.onRoleChanged) {
+        callbacks.onRoleChanged(null, null, null);
+    }
     if (currentUser) {
         showRoomsModal(message);
     } else {
@@ -406,6 +546,19 @@ export function showAuthModal(initialNotice = "") {
         };
 
         render();
+
+        activeModalMembershipHandler = (event) => {
+            if (!currentRoom || event?.roomId !== currentRoom.id) return;
+            members = mergeMemberListFromEvent(members, event);
+            if (currentUser && event.userId === currentUser.id && event.role) {
+                rooms = rooms.map(r => r.id === event.roomId ? { ...r, role: event.role } : r);
+            }
+            const activeEl = document.activeElement;
+            const isTypingInInput = activeEl && card.contains(activeEl) && activeEl.tagName === "INPUT";
+            if (!isTypingInInput) {
+                render();
+            }
+        };
     });
 }
 
@@ -712,6 +865,15 @@ export async function showManageMembersModal() {
         };
 
         await loadMembers();
+
+        activeModalMembershipHandler = (event) => {
+            if (!currentRoom || event?.roomId !== currentRoom.id) return;
+            members = mergeMemberListFromEvent(members, event);
+            if (confirmTarget && event.action === "MEMBER_REMOVED" && confirmTarget.userId === event.userId) {
+                confirmTarget = null;
+            }
+            render();
+        };
     });
 }
 
@@ -764,6 +926,8 @@ export async function showRoomsModal(noticeMsg = "") {
             return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
         };
 
+        let draftRoomName = "";
+
         const render = (statusMsg = "", errMsg = loadError) => {
             card.replaceChildren();
 
@@ -805,6 +969,10 @@ export async function showRoomsModal(noticeMsg = "") {
             nameInput.style.flex = "1";
             nameInput.placeholder = "Room name (e.g. Sprint Architecture)";
             nameInput.required = true;
+            nameInput.value = draftRoomName;
+            nameInput.addEventListener("input", () => {
+                draftRoomName = nameInput.value;
+            });
             const createBtn = document.createElement("button");
             createBtn.type = "submit";
             createBtn.className = "collab-btn-primary";
@@ -1136,6 +1304,9 @@ export async function showRoomsModal(noticeMsg = "") {
                 currentUser = null;
                 currentRoom = null;
                 updateTopbarLabels();
+                if (callbacks?.onRoleChanged) {
+                    callbacks.onRoleChanged(null, null, null);
+                }
                 if (callbacks?.onDisconnectRoom) {
                     await callbacks.onDisconnectRoom();
                 }
@@ -1146,6 +1317,19 @@ export async function showRoomsModal(noticeMsg = "") {
         };
 
         render();
+
+        activeModalMembershipHandler = (event) => {
+            if (!currentRoom || event?.roomId !== currentRoom.id) return;
+            members = mergeMemberListFromEvent(members, event);
+            if (currentUser && event.userId === currentUser.id && event.role) {
+                rooms = rooms.map(r => r.id === event.roomId ? { ...r, role: event.role } : r);
+            }
+            const activeEl = document.activeElement;
+            const isTypingInInput = activeEl && card.contains(activeEl) && activeEl.tagName === "INPUT";
+            if (!isTypingInInput) {
+                render();
+            }
+        };
     });
 }
 
@@ -1201,11 +1385,16 @@ export async function initCollaborationAccess(options) {
     manageMembersBtnEl.style.display = "none";
     manageMembersBtnEl.addEventListener("click", () => showManageMembersModal());
 
+    roleBadgeEl = document.createElement("span");
+    roleBadgeEl.id = "collab-role-badge";
+    roleBadgeEl.className = "collab-role-badge";
+    roleBadgeEl.style.display = "none";
+
     if (topbarLeft) {
         const roomGroup = document.createElement("div");
         roomGroup.id = "collab-room-group";
         roomGroup.className = "topbar-room-group";
-        roomGroup.append(roomBtnEl, manageMembersBtnEl);
+        roomGroup.append(roomBtnEl, roleBadgeEl, manageMembersBtnEl);
         topbarLeft.appendChild(roomGroup);
     }
 
@@ -1226,7 +1415,8 @@ export async function initCollaborationAccess(options) {
         topbarRight.insertBefore(authBtnEl, topbarRight.firstChild);
         if (!topbarLeft) {
             topbarRight.insertBefore(manageMembersBtnEl, authBtnEl);
-            topbarRight.insertBefore(roomBtnEl, manageMembersBtnEl);
+            topbarRight.insertBefore(roleBadgeEl, manageMembersBtnEl);
+            topbarRight.insertBefore(roomBtnEl, roleBadgeEl);
         }
     }
 

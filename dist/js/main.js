@@ -21,6 +21,7 @@ import {
   getAffectedElementIds,
   registerHistoryActionHandler,
   registerDeleteActionHandler,
+  setReadOnlyMode,
   clearHistory,
   notify
 } from './core/state.js';
@@ -43,7 +44,7 @@ import { onShapeCommitted, updateCanvasCursor } from './features/tools/tool-mana
 import { createPencilStroke, addPencilPoint } from './features/drawing/pencil.js';
 import { normalizeFreehandElement } from './features/drawing/freehand.js';
 import { measureText } from './features/drawing/text.js';
-import { startTextEditor, commitTextEditor, isEditingText } from './features/ui/text-editor.js';
+import { startTextEditor, commitTextEditor, cancelTextEditor, isEditingText } from './features/ui/text-editor.js';
 import { hitTestElements, hitTestElementsIncludingLocked, doesElementIntersectBox } from './features/selection/hit-test.js';
 import { hitTestTransformHandles, resizeElement, hitTestLineEndpointHandles, hitTestLineMidpointHandles, hitTestLineIntermediateHandles } from './features/selection/transform.js';
 import { initZoomControls } from './features/ui/zoom-controls.js';
@@ -65,8 +66,10 @@ import { setSnapGuides, clearSnapGuides } from './features/selection/snap-overla
 import { initFloatingToolbar } from './features/ui/floating-toolbar.js';
 import { initLayersPanel } from './features/ui/layers-panel.js';
 import {
+    applyRoomMembershipEvent,
     handleRoomAccessRevoked,
     initCollaborationAccess,
+    refreshCurrentRoomDetails,
     showAuthModal
 } from './features/ui/collab-auth-ui.js';
 import { waitForAuthReady } from './features/api/auth-api.js';
@@ -74,6 +77,7 @@ import { waitForAuthReady } from './features/api/auth-api.js';
 import {
     connectDrawingRoom,
     isCollaborationConnected,
+    setCollaborationCanEdit,
     sendDrawingDelta,
     sendCursorUpdate,
     sendSelectionUpdate,
@@ -963,6 +967,9 @@ function handlePointerDown(event) {
 
   // 1. Text Tool: spawn inline textarea editor at clicked location
   if (activeToolType === 'text') {
+    if (state.isReadOnly) {
+      return;
+    }
     startTextEditor({ sceneX: scenePos.x, sceneY: scenePos.y });
     return;
   }
@@ -971,6 +978,31 @@ function handlePointerDown(event) {
   if (activeToolType === 'selection') {
     const selectedIds = Object.keys(state.selectedElementIds);
     const hitElement = hitTestElements(scenePos.x, scenePos.y, state.elements, state.viewport.zoom);
+
+    if (state.isReadOnly) {
+      if (hitElement) {
+        if (event.shiftKey) {
+          toggleElementSelection(hitElement.id);
+        } else if (!state.selectedElementIds[hitElement.id]) {
+          setSelectedElementIds([hitElement.id]);
+        }
+        return;
+      }
+      if (!event.shiftKey) {
+        setSelectedElementIds([]);
+      }
+      isMarqueeSelecting = true;
+      startScenePos = scenePos;
+      currentDraft = {
+        type: 'selection',
+        x: scenePos.x,
+        y: scenePos.y,
+        width: 0,
+        height: 0
+      };
+      setDraftElement(currentDraft);
+      return;
+    }
 
     // 2a. Check if clicking on an active transform handle of a single selected element.
     // Skip handle capture during Shift+Click (multi-select) or when a higher z-order shape covers the pointer.
@@ -1095,6 +1127,7 @@ function handlePointerDown(event) {
 
   // 3. Freehand Pencil Drawing Tool
   if (activeToolType === 'freedraw') {
+    if (state.isReadOnly) return;
     isDrawing = true;
     startScenePos = scenePos;
     currentDraft = createPencilStroke(scenePos.x, scenePos.y, {
@@ -1110,7 +1143,7 @@ function handlePointerDown(event) {
 
   // 4. Basic Shape Drawing Tools
   const basicShapeTools = ['rectangle', 'ellipse', 'diamond', 'line', 'arrow'];
-  if (!basicShapeTools.includes(activeToolType)) {
+  if (state.isReadOnly || !basicShapeTools.includes(activeToolType)) {
     return;
   }
 
@@ -1881,6 +1914,9 @@ function handleDoubleClick(event) {
     }
 
     const state = getState();
+    if (state.isReadOnly) {
+        return;
+    }
     const container = canvasElements.container;
 
     if (!container) return;
@@ -2151,7 +2187,7 @@ async function initializeApp() {
 
   // Initialize drag & drop file loading on canvas container
   initDragAndDrop(canvasElements.container, content => {
-    if (loadFromJsonString(content, getState(), notify)) {
+    if (!getState().isReadOnly && loadFromJsonString(content, getState(), notify)) {
       saveToLocalStorage(getState());
     }
   });
@@ -2313,6 +2349,115 @@ function resetCollaborationPresenceUI() {
 
 // Connect to an authorized drawing room using short-lived server-issued credentials.
 let latestRoomConnectSeq = 0;
+
+function abortAllActiveEditsForReadOnly() {
+    if (syncTimer !== null) {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+    }
+    pendingUpserts.clear();
+    pendingDeletions.clear();
+
+    pendingTextEditElementId = null;
+    if (isEditingText()) {
+        cancelTextEditor();
+    }
+
+    if (pendingPointerGesture) {
+        abortPendingPointerGesture();
+    }
+    if (pendingHistoryOperation) {
+        if (pendingHistoryOperation.timeoutId) {
+            clearTimeout(pendingHistoryOperation.timeoutId);
+        }
+        pendingHistoryOperation = null;
+    }
+    if (pendingDeleteOperation) {
+        if (pendingDeleteOperation.timeoutId) {
+            clearTimeout(pendingDeleteOperation.timeoutId);
+        }
+        pendingDeleteOperation = null;
+    }
+
+    const hadMutatingGesture =
+        isDraggingElements ||
+        isResizing ||
+        isDraggingEndpoint ||
+        isDraggingBendPoint;
+
+    if (hadMutatingGesture && Array.isArray(beforeGestureSnapshot)) {
+        const state = getState();
+        isApplyingRemoteUpdate = true;
+        try {
+            state.elements = beforeGestureSnapshot.map(el => ({ ...el }));
+            previousElements = JSON.stringify(state.elements);
+            notify();
+        } finally {
+            isApplyingRemoteUpdate = false;
+        }
+    }
+
+    isDraggingElements = false;
+    hasSentEditingStart = false;
+    dragInitialPositions = {};
+    isResizing = false;
+    activeResizeHandle = null;
+    resizingElementId = null;
+    initialResizeBounds = null;
+    isDraggingEndpoint = false;
+    endpointDragElementId = null;
+    endpointDragHandle = null;
+    endpointDragInitialPoints = null;
+    endpointDragInitialOrigin = null;
+    isDraggingBendPoint = false;
+    bendPointElementId = null;
+    bendPointIndex = null;
+    bendPointInitialPoints = null;
+    bendPointInitialOrigin = null;
+    beforeGestureSnapshot = null;
+    gestureHasMoved = false;
+
+    isDrawing = false;
+    isMarqueeSelecting = false;
+    currentDraft = null;
+    clearDraftElement();
+    clearSnapGuides();
+
+    for (const [elId, lock] of collaborativeLocks.entries()) {
+        if (lock && lock.clientId === cursorId) {
+            collaborativeLocks.delete(elId);
+        }
+    }
+    pendingLockRequests.clear();
+    deniedLockRequests.clear();
+    releaseAfterGrant.clear();
+    pendingLockGestureIds.clear();
+    activeGestureLockIds.clear();
+    releasingLocks.clear();
+}
+
+function applyCollaborationRole(role, previousRole = null) {
+    const readOnly = role === "VIEWER";
+    setCollaborationCanEdit(!readOnly);
+    if (readOnly) {
+        abortAllActiveEditsForReadOnly();
+        setReadOnlyMode(true);
+        if (canvasElements.container) {
+            updateCanvasCursor(getState().activeTool.type);
+        }
+        if (previousRole && previousRole !== "VIEWER") {
+            showCollaborationNotice("Your room role changed to VIEWER (read-only). Editing is now disabled.");
+        }
+    } else {
+        setReadOnlyMode(false);
+        if (canvasElements.container) {
+            updateCanvasCursor(getState().activeTool.type);
+        }
+        if (previousRole === "VIEWER" && (role === "EDITOR" || role === "OWNER")) {
+            showCollaborationNotice(`Your room role changed to ${role}. Editing is now enabled.`);
+        }
+    }
+}
 
 async function connectAuthorizedRoom(targetRoomId) {
     const connectSeq = ++latestRoomConnectSeq;
@@ -2976,6 +3121,27 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
     } else if (authErr?.evicted || authErr?.status === 403) {
         handleRoomAccessRevoked(authErr?.message || "You no longer have access to this room.");
     }
+},
+{
+    onMembershipChanged: (membershipEvent) => {
+        applyRoomMembershipEvent(membershipEvent);
+    },
+    onStompPermissionError: async ({ roomId }) => {
+        applyCollaborationRole("VIEWER");
+        showCollaborationNotice("Read-only mode: your room role is VIEWER.");
+        try {
+            const refreshedRoom = await refreshCurrentRoomDetails(roomId);
+            if (refreshedRoom && connectSeq === latestRoomConnectSeq) {
+                await connectAuthorizedRoom(roomId);
+            }
+        } catch (err) {
+            if (err?.status === 401 || err?.sessionExpired) {
+                showAuthModal(err?.message || "Please sign in again.");
+            } else {
+                handleRoomAccessRevoked(err?.message || "You no longer have access to this room.");
+            }
+        }
+    }
 }
 );
 }
@@ -3024,6 +3190,11 @@ if (selectionChanged) {
 
 // If only selection changed, drawing synchronization isn't needed.
 if (!elementsChanged) {
+    return;
+}
+
+if (state.isReadOnly) {
+    previousElements = currentElements;
     return;
 }
 
@@ -3140,6 +3311,9 @@ if (!elementsChanged) {
         pendingDeletions.clear();
 
         if (upserts.length > 0 || Object.keys(deletions).length > 0) {
+            if (getState().isReadOnly) {
+                return;
+            }
             lastDrawingDeltaSentAt = Date.now();
             sendDrawingDelta(
                 currentUserName,
@@ -3158,13 +3332,18 @@ initCollaborationAccess({
             currentUserName = user.username;
         }
     },
-    onConnectRoom: async (authorizedRoomId, user) => {
+    onRoleChanged: (role, _roomSummary, previousRole) => {
+        applyCollaborationRole(role, previousRole);
+    },
+    onConnectRoom: async (authorizedRoomId, user, roomSummary) => {
         if (user?.username) {
             currentUserName = user.username;
         }
+        applyCollaborationRole(roomSummary?.role || null, null);
         await connectAuthorizedRoom(authorizedRoomId);
     },
     onDisconnectRoom: async () => {
+        applyCollaborationRole(null, null);
         await disconnectDrawingRoom().catch(() => {});
         resetCollaborationLockState();
         remoteCursors.forEach(el => el.remove());
