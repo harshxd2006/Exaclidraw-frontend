@@ -2,7 +2,8 @@ import {
     fetchCurrentUser,
     loginUser,
     logoutUser,
-    registerUser
+    registerUser,
+    setAuthReadyPromise
 } from "../api/auth-api.js";
 import {
     acceptRoomInvite,
@@ -1230,7 +1231,7 @@ export async function initCollaborationAccess(options) {
     }
 
     try {
-        currentUser = await fetchCurrentUser();
+        currentUser = await setAuthReadyPromise(fetchCurrentUser());
     } catch {
         currentUser = null;
     }

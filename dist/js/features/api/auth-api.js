@@ -7,6 +7,16 @@ const CSRF_HEADER_NAME = "X-XSRF-TOKEN";
 
 let inMemoryCsrfToken = "";
 let csrfFetchPromise = null;
+let authReadyPromise = Promise.resolve();
+
+export function setAuthReadyPromise(promise) {
+    authReadyPromise = Promise.resolve(promise).catch(() => null);
+    return authReadyPromise;
+}
+
+export function waitForAuthReady() {
+    return authReadyPromise;
+}
 
 // Purge any legacy client-stored JWT from pre-R4 sessions.
 try {
@@ -82,9 +92,12 @@ export async function ensureCsrfToken(forceRefresh = false) {
     }
 
     if (!csrfFetchPromise) {
+        const csrfUrl = forceRefresh
+            ? `${API_BASE_URL}/auth/csrf?refresh=true`
+            : `${API_BASE_URL}/auth/csrf`;
         csrfFetchPromise = (async () => {
             try {
-                const response = await fetch(`${API_BASE_URL}/auth/csrf`, {
+                const response = await fetch(csrfUrl, {
                     method: "GET",
                     credentials: "include"
                 });
@@ -193,9 +206,18 @@ export async function fetchCurrentUser() {
         method: "GET"
     });
 
-    if (response.status === 401 || response.status === 403) {
+    if (response.status === 401) {
         clearAuthSession();
         return null;
+    }
+
+    if (response.status === 403) {
+        const data = await response.json().catch(() => null);
+        if (data?.error === "Account is disabled") {
+            clearAuthSession();
+            return null;
+        }
+        throw new Error(data?.error || "Access verification failed (HTTP 403)");
     }
 
     if (!response.ok) {
@@ -208,19 +230,49 @@ export async function fetchCurrentUser() {
 }
 
 export async function requestWsTicket() {
+    await waitForAuthReady();
+
     const response = await apiFetch(`${API_BASE_URL}/auth/ws-ticket`, {
         method: "POST"
     });
 
-    if (response.status === 401 || response.status === 403) {
+    if (response.status === 401) {
         clearAuthSession();
         const err = new Error("Session expired. Please sign in again.");
-        err.status = response.status;
+        err.status = 401;
+        err.sessionExpired = true;
+        throw err;
+    }
+
+    if (response.status === 403) {
+        const data = await response.json().catch(() => null);
+        const backendError = data?.error || "";
+        const disabled = backendError === "Account is disabled";
+        if (disabled) {
+            clearAuthSession();
+        }
+        const err = new Error(backendError || "WebSocket access denied (HTTP 403). Please try again.");
+        err.status = 403;
+        err.sessionExpired = disabled;
+        err.disabled = disabled;
+        err.csrfRejected = !backendError || backendError === "Access denied";
+        throw err;
+    }
+
+    if (response.status === 429) {
+        const data = await response.json().catch(() => null);
+        const err = new Error(data?.error || "Too many WebSocket ticket requests. Retrying shortly.");
+        err.status = 429;
+        err.rateLimited = true;
+        err.transient = true;
         throw err;
     }
 
     if (!response.ok) {
-        throw new Error(await parseError(response, "Failed to obtain WebSocket ticket"));
+        const err = new Error(await parseError(response, "Failed to obtain WebSocket ticket"));
+        err.status = response.status;
+        err.transient = response.status >= 500;
+        throw err;
     }
 
     return response.json();

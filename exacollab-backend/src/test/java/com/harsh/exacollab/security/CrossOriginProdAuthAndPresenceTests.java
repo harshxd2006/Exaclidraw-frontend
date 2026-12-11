@@ -302,6 +302,70 @@ class CrossOriginProdAuthAndPresenceTests {
                     .andExpect(jsonPath("$.ticket").isNotEmpty())
                     .andExpect(jsonPath("$.clientId").isNotEmpty())
                     .andExpect(jsonPath("$.user.username").value("prod_user_1"));
+
+            // 6. Force-refreshing CSRF (?refresh=true) rotates XSRF-TOKEN, clears duplicate legacy cookie, and succeeds on ws-ticket.
+            MvcResult refreshCsrfRes = mockMvc.perform(get("/api/auth/csrf")
+                            .param("refresh", "true")
+                            .with(req -> {
+                                req.setSecure(true);
+                                return req;
+                            })
+                            .header("Origin", origin)
+                            .cookie(new Cookie("XSRF-TOKEN", "old-unpartitioned-token"), xsrfCookie))
+                    .andExpect(status().isOk())
+                    .andExpect(header().exists("X-XSRF-TOKEN"))
+                    .andReturn();
+
+            String rotatedToken = refreshCsrfRes.getResponse().getHeader("X-XSRF-TOKEN");
+            assertNotNull(rotatedToken);
+            assertFalse(rotatedToken.equals(xsrfHeader));
+            String refreshCookies = String.join("\n", refreshCsrfRes.getResponse().getHeaders(HttpHeaders.SET_COOKIE));
+            assertTrue(refreshCookies.contains("XSRF-TOKEN=" + rotatedToken));
+            assertTrue(refreshCookies.contains("Partitioned"));
+
+            // Browser still sending an orphaned legacy cookie alongside valid partitioned cookies succeeds cleanly.
+            mockMvc.perform(post("/api/auth/ws-ticket")
+                            .with(req -> {
+                                req.setSecure(true);
+                                return req;
+                            })
+                            .header("Origin", origin)
+                            .cookie(
+                                    staleCookie,
+                                    authCookie,
+                                    new Cookie("XSRF-TOKEN", "old-unpartitioned-token"),
+                                    new Cookie("XSRF-TOKEN", rotatedToken)
+                            )
+                            .header("X-XSRF-TOKEN", rotatedToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.ticket").isNotEmpty());
+
+            // 7. Two rapid ws-ticket requests produce distinct single-use tickets.
+            MvcResult ticketResA = mockMvc.perform(post("/api/auth/ws-ticket")
+                            .with(req -> {
+                                req.setSecure(true);
+                                return req;
+                            })
+                            .header("Origin", origin)
+                            .cookie(authCookie, new Cookie("XSRF-TOKEN", rotatedToken))
+                            .header("X-XSRF-TOKEN", rotatedToken))
+                    .andExpect(status().isOk())
+                    .andReturn();
+
+            MvcResult ticketResB = mockMvc.perform(post("/api/auth/ws-ticket")
+                            .with(req -> {
+                                req.setSecure(true);
+                                return req;
+                            })
+                            .header("Origin", origin)
+                            .cookie(authCookie, new Cookie("XSRF-TOKEN", rotatedToken))
+                            .header("X-XSRF-TOKEN", rotatedToken))
+                    .andExpect(status().isOk())
+                    .andReturn();
+
+            String ticketA = com.jayway.jsonpath.JsonPath.read(ticketResA.getResponse().getContentAsString(), "$.ticket");
+            String ticketB = com.jayway.jsonpath.JsonPath.read(ticketResB.getResponse().getContentAsString(), "$.ticket");
+            assertFalse(ticketA.equals(ticketB));
         }
     }
 

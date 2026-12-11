@@ -100,6 +100,65 @@ public class SecurityConfig {
     }
 
     @Bean
+    public org.springframework.security.web.csrf.CsrfTokenRepository csrfTokenRepository() {
+        CookieCsrfTokenRepository delegateCsrfRepo = CookieCsrfTokenRepository.withHttpOnlyFalse();
+        delegateCsrfRepo.setCookiePath("/");
+        final boolean partitionedCrossSite = requireHttps && "None".equalsIgnoreCase(cookieSameSite);
+        delegateCsrfRepo.setCookieCustomizer(cookie -> {
+            cookie.httpOnly(false)
+                    .secure(requireHttps)
+                    .sameSite(cookieSameSite);
+            if (cookieDomain != null && !cookieDomain.isBlank()) {
+                cookie.domain(cookieDomain.trim());
+            }
+        });
+
+        if (!partitionedCrossSite) {
+            return delegateCsrfRepo;
+        }
+
+        return new org.springframework.security.web.csrf.CsrfTokenRepository() {
+            @Override
+            public CsrfToken generateToken(HttpServletRequest request) {
+                return delegateCsrfRepo.generateToken(request);
+            }
+
+            @Override
+            public void saveToken(CsrfToken token, HttpServletRequest request, HttpServletResponse response) {
+                String tokenValue = token != null ? token.getToken() : "";
+                org.springframework.http.ResponseCookie.ResponseCookieBuilder builder =
+                        org.springframework.http.ResponseCookie.from("XSRF-TOKEN", tokenValue)
+                                .httpOnly(false)
+                                .secure(requireHttps)
+                                .sameSite(cookieSameSite)
+                                .partitioned(true)
+                                .path("/")
+                                .maxAge(token == null ? 0L : -1L);
+                if (cookieDomain != null && !cookieDomain.isBlank()) {
+                    builder.domain(cookieDomain.trim());
+                }
+                response.addHeader(HttpHeaders.SET_COOKIE, builder.build().toString());
+            }
+
+            @Override
+            public CsrfToken loadToken(HttpServletRequest request) {
+                String headerToken = request != null ? request.getHeader("X-XSRF-TOKEN") : null;
+                if (headerToken != null && !headerToken.isBlank()) {
+                    String trimmedHeader = headerToken.trim();
+                    for (String val : resolveCookieValues(request, "XSRF-TOKEN")) {
+                        if (val.equals(trimmedHeader)) {
+                            return new org.springframework.security.web.csrf.DefaultCsrfToken(
+                                    "X-XSRF-TOKEN", "_csrf", val
+                            );
+                        }
+                    }
+                }
+                return delegateCsrfRepo.loadToken(request);
+            }
+        };
+    }
+
+    @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
         Converter<Jwt, AbstractAuthenticationToken> jwtAuthConverter = jwt -> {
             AuthenticatedUserPrincipal claimedUser;
@@ -138,48 +197,7 @@ public class SecurityConfig {
             );
         };
 
-        CookieCsrfTokenRepository delegateCsrfRepo = CookieCsrfTokenRepository.withHttpOnlyFalse();
-        delegateCsrfRepo.setCookiePath("/");
-        final boolean partitionedCrossSite = requireHttps && "None".equalsIgnoreCase(cookieSameSite);
-        delegateCsrfRepo.setCookieCustomizer(cookie -> {
-            cookie.httpOnly(false)
-                    .secure(requireHttps)
-                    .sameSite(cookieSameSite);
-            if (cookieDomain != null && !cookieDomain.isBlank()) {
-                cookie.domain(cookieDomain.trim());
-            }
-        });
-
-        org.springframework.security.web.csrf.CsrfTokenRepository csrfRepository = partitionedCrossSite
-                ? new org.springframework.security.web.csrf.CsrfTokenRepository() {
-                    @Override
-                    public CsrfToken generateToken(HttpServletRequest request) {
-                        return delegateCsrfRepo.generateToken(request);
-                    }
-
-                    @Override
-                    public void saveToken(CsrfToken token, HttpServletRequest request, HttpServletResponse response) {
-                        String tokenValue = token != null ? token.getToken() : "";
-                        org.springframework.http.ResponseCookie.ResponseCookieBuilder builder =
-                                org.springframework.http.ResponseCookie.from("XSRF-TOKEN", tokenValue)
-                                        .httpOnly(false)
-                                        .secure(requireHttps)
-                                        .sameSite(cookieSameSite)
-                                        .partitioned(true)
-                                        .path("/")
-                                        .maxAge(token == null ? 0L : -1L);
-                        if (cookieDomain != null && !cookieDomain.isBlank()) {
-                            builder.domain(cookieDomain.trim());
-                        }
-                        response.addHeader(HttpHeaders.SET_COOKIE, builder.build().toString());
-                    }
-
-                    @Override
-                    public CsrfToken loadToken(HttpServletRequest request) {
-                        return delegateCsrfRepo.loadToken(request);
-                    }
-                }
-                : delegateCsrfRepo;
+        org.springframework.security.web.csrf.CsrfTokenRepository csrfRepository = csrfTokenRepository();
 
         CsrfTokenRequestAttributeHandler requestHandler = new CsrfTokenRequestAttributeHandler();
         requestHandler.setCsrfRequestAttributeName(null);
@@ -263,17 +281,60 @@ public class SecurityConfig {
     }
 
     private static String resolveCookieValue(HttpServletRequest request, String cookieName) {
-        Cookie[] cookies = request.getCookies();
-        if (cookies == null || cookieName == null) {
-            return null;
+        List<String> values = resolveCookieValues(request, cookieName);
+        return values.isEmpty() ? null : values.get(0);
+    }
+
+    private static List<String> resolveCookieValues(HttpServletRequest request, String cookieName) {
+        if (request == null || cookieName == null) {
+            return List.of();
         }
+        Cookie[] cookies = request.getCookies();
+        if (cookies == null) {
+            return List.of();
+        }
+        java.util.ArrayList<String> matches = new java.util.ArrayList<>();
         for (Cookie cookie : cookies) {
             if (cookieName.equals(cookie.getName())) {
                 String value = cookie.getValue();
-                return (value != null && !value.isBlank()) ? value.trim() : null;
+                if (value != null && !value.isBlank()) {
+                    matches.add(value.trim());
+                }
             }
         }
-        return null;
+        return matches;
+    }
+
+    private static int countCookies(HttpServletRequest request, String cookieName) {
+        if (request == null || cookieName == null || request.getCookies() == null) {
+            return 0;
+        }
+        int count = 0;
+        for (Cookie cookie : request.getCookies()) {
+            if (cookieName.equals(cookie.getName())) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private void expireLegacyUnpartitionedCookie(
+            HttpServletResponse response,
+            String name,
+            String path,
+            boolean httpOnly) {
+        org.springframework.http.ResponseCookie.ResponseCookieBuilder builder =
+                org.springframework.http.ResponseCookie.from(name, "")
+                        .httpOnly(httpOnly)
+                        .secure(requireHttps)
+                        .sameSite(cookieSameSite)
+                        .partitioned(false)
+                        .path(path)
+                        .maxAge(0L);
+        if (cookieDomain != null && !cookieDomain.isBlank()) {
+            builder.domain(cookieDomain.trim());
+        }
+        response.addHeader(HttpHeaders.SET_COOKIE, builder.build().toString());
     }
 
     private static final class CookieJwtAuthenticationFilter extends OncePerRequestFilter {
@@ -309,15 +370,24 @@ public class SecurityConfig {
                 FilterChain filterChain) throws ServletException, IOException {
             Authentication existing = SecurityContextHolder.getContext().getAuthentication();
             if (existing == null && headerTokenResolver.resolve(request) == null) {
-                String cookieToken = resolveCookieValue(request, authCookieName);
-                if (cookieToken != null) {
-                    try {
-                        Jwt jwt = jwtDecoder.decode(cookieToken);
-                        AbstractAuthenticationToken auth = jwtAuthConverter.convert(jwt);
-                        if (auth != null) {
-                            SecurityContextHolder.getContext().setAuthentication(auth);
+                List<String> cookieTokens = resolveCookieValues(request, authCookieName);
+                if (!cookieTokens.isEmpty()) {
+                    AbstractAuthenticationToken validAuth = null;
+                    for (String cookieToken : cookieTokens) {
+                        try {
+                            Jwt jwt = jwtDecoder.decode(cookieToken);
+                            AbstractAuthenticationToken auth = jwtAuthConverter.convert(jwt);
+                            if (auth != null) {
+                                validAuth = auth;
+                                break;
+                            }
+                        } catch (JwtException | AuthenticationException | IllegalArgumentException ex) {
+                            // Try next cookie in case a stale unpartitioned cookie shadowed a valid partitioned one.
                         }
-                    } catch (JwtException | AuthenticationException | IllegalArgumentException ex) {
+                    }
+                    if (validAuth != null) {
+                        SecurityContextHolder.getContext().setAuthentication(validAuth);
+                    } else {
                         SecurityContextHolder.clearContext();
                         expireAuthCookie(response);
                     }
@@ -336,6 +406,18 @@ public class SecurityConfig {
                             .maxAge(0L);
             if (requireHttps && "None".equalsIgnoreCase(cookieSameSite)) {
                 builder.partitioned(true);
+                org.springframework.http.ResponseCookie.ResponseCookieBuilder legacyBuilder =
+                        org.springframework.http.ResponseCookie.from(authCookieName, "")
+                                .httpOnly(true)
+                                .secure(requireHttps)
+                                .sameSite(cookieSameSite)
+                                .partitioned(false)
+                                .path("/api")
+                                .maxAge(0L);
+                if (cookieDomain != null && !cookieDomain.isBlank()) {
+                    legacyBuilder.domain(cookieDomain.trim());
+                }
+                response.addHeader(HttpHeaders.SET_COOKIE, legacyBuilder.build().toString());
             }
             if (cookieDomain != null && !cookieDomain.isBlank()) {
                 builder.domain(cookieDomain.trim());

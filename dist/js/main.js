@@ -69,6 +69,7 @@ import {
     initCollaborationAccess,
     showAuthModal
 } from './features/ui/collab-auth-ui.js';
+import { waitForAuthReady } from './features/api/auth-api.js';
 
 import {
     connectDrawingRoom,
@@ -2311,8 +2312,20 @@ function resetCollaborationPresenceUI() {
 }
 
 // Connect to an authorized drawing room using short-lived server-issued credentials.
+let latestRoomConnectSeq = 0;
+
 async function connectAuthorizedRoom(targetRoomId) {
+    const connectSeq = ++latestRoomConnectSeq;
+    await waitForAuthReady();
+    if (connectSeq !== latestRoomConnectSeq) {
+        return;
+    }
+
     await disconnectDrawingRoom().catch(() => {});
+    if (connectSeq !== latestRoomConnectSeq) {
+        return;
+    }
+
     resetCollaborationLockState();
     remoteCursors.forEach(el => el.remove());
     remoteCursors.clear();
@@ -2320,7 +2333,7 @@ async function connectAuthorizedRoom(targetRoomId) {
     knownDeletionVersions.clear();
     resetCollaborationPresenceUI();
 
-    connectDrawingRoom(
+    await connectDrawingRoom(
         targetRoomId,
 
     // 1. Handles received drawing updates.
@@ -2958,9 +2971,9 @@ let cursorElement = remoteCursors.get(cursorMessage.sessionId);
     remoteSelections.clear();
     resetCollaborationPresenceUI();
     showCollaborationNotice(authErr?.message || "Room authorization failed.");
-    if (authErr?.status === 401) {
+    if (authErr?.sessionExpired || authErr?.status === 401) {
         showAuthModal(authErr?.message || "Please sign in again.");
-    } else {
+    } else if (authErr?.evicted || authErr?.status === 403) {
         handleRoomAccessRevoked(authErr?.message || "You no longer have access to this room.");
     }
 }

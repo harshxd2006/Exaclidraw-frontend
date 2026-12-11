@@ -28,10 +28,12 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtException;
 import org.springframework.security.web.csrf.CsrfToken;
+import org.springframework.security.web.csrf.CsrfTokenRepository;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.Locale;
@@ -47,6 +49,7 @@ public class AuthController {
     private final WsTicketService wsTicketService;
     private final JwtRevocationService jwtRevocationService;
     private final RateLimitService rateLimitService;
+    private final CsrfTokenRepository csrfTokenRepository;
     private final String authCookieName;
     private final long jwtTtlSeconds;
     private final boolean requireHttps;
@@ -62,6 +65,7 @@ public class AuthController {
             WsTicketService wsTicketService,
             JwtRevocationService jwtRevocationService,
             RateLimitService rateLimitService,
+            CsrfTokenRepository csrfTokenRepository,
             @Value("${app.auth.cookie.name:exacollab_auth}") String authCookieName,
             @Value("${app.jwt.ttl-seconds:86400}") long jwtTtlSeconds,
             @Value("${app.security.require-https:false}") boolean requireHttps,
@@ -73,6 +77,7 @@ public class AuthController {
         this.wsTicketService = wsTicketService;
         this.jwtRevocationService = jwtRevocationService;
         this.rateLimitService = rateLimitService;
+        this.csrfTokenRepository = csrfTokenRepository;
         this.authCookieName = authCookieName;
         this.jwtTtlSeconds = jwtTtlSeconds;
         this.requireHttps = requireHttps;
@@ -178,8 +183,20 @@ public class AuthController {
     }
 
     @GetMapping("/csrf")
-    public ResponseEntity<Map<String, String>> csrf(CsrfToken csrfToken) {
-        String token = csrfToken != null ? csrfToken.getToken() : "";
+    public ResponseEntity<Map<String, String>> csrf(
+            @RequestParam(defaultValue = "false") boolean refresh,
+            CsrfToken csrfToken,
+            HttpServletRequest httpRequest,
+            HttpServletResponse httpResponse) {
+        CsrfToken activeToken = csrfToken;
+        if (refresh || activeToken == null || activeToken.getToken() == null || activeToken.getToken().isBlank()) {
+            activeToken = csrfTokenRepository.generateToken(httpRequest);
+            csrfTokenRepository.saveToken(activeToken, httpRequest, httpResponse);
+        }
+        String token = activeToken != null ? activeToken.getToken() : "";
+        if (!token.isEmpty()) {
+            httpResponse.setHeader("X-XSRF-TOKEN", token);
+        }
         return ResponseEntity.ok(Map.of("csrfToken", token));
     }
 
